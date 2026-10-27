@@ -45,6 +45,7 @@ COPY ["supervisord.conf", "/etc/supervisor/conf.d/"]
 COPY ["kea-dhcp4.conf.j2", "/usr/share/sonic/templates/"]
 COPY ["critical_processes", "/etc/supervisor/"]
 COPY ["lease_update.sh", "/etc/kea/"]
+COPY ["dhcp-diagnostics.py", "/usr/bin/"]
 COPY ["kea-dhcp4-init.conf", "/etc/kea/kea-dhcp4.conf"]
 COPY ["cli", "/cli/"]
 

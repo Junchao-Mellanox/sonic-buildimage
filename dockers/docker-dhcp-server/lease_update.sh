@@ -10,3 +10,8 @@ else
     # Send SIGUSR1 signal to dhcpservd.py
     kill -s 10 ${pid}
 fi
+update_rc=$?
+# The Kea run-script hook is asynchronous. Snapshot its file state without
+# changing the live database or the original notification's return status.
+timeout --kill-after=1s 3s python3 /usr/bin/dhcp-diagnostics.py
+exit "$update_rc"

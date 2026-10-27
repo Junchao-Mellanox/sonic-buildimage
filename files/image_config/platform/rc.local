@@ -225,13 +225,28 @@ program_console_speed()
 
 request_dpu_midplane_ip()
 {
-    local INTERFACE="eth0-midplane"
+    local INTERFACE="eth0-midplane" dhcp_rc
+    if [ -r /usr/local/lib/dpu-midplane-trace.sh ]; then
+        . /usr/local/lib/dpu-midplane-trace.sh
+    else
+        dpu_midplane_mark() { :; }
+    fi
+    dpu_midplane_mark rc-local-enter
     if ip link show "$INTERFACE" 2> /dev/null; then
+        dpu_midplane_mark dhclient-release-start
         echo "dhclient -r $INTERFACE"
         /usr/sbin/dhclient -r "$INTERFACE"
+        dhcp_rc=$?
+        dpu_midplane_mark dhclient-release-end "rc=$dhcp_rc"
         sleep 1
+        dpu_midplane_mark dhclient-request-start
         echo "timeout 5s dhclient $INTERFACE"
         timeout 5s /usr/sbin/dhclient "$INTERFACE"
+        dhcp_rc=$?
+        dpu_midplane_mark dhclient-request-end "rc=$dhcp_rc"
+        return "$dhcp_rc"
+    else
+        dpu_midplane_mark rc-local-skip "reason=interface-absent"
     fi
 }
 

@@ -40,6 +40,9 @@ $(DOCKER_DHCP_SERVER)_CONTAINER_NAME = dhcp_server
 $(DOCKER_DHCP_SERVER)_VERSION = 1.0.0
 $(DOCKER_DHCP_SERVER)_PACKAGE_NAME = dhcp-server
 $(DOCKER_DHCP_SERVER)_CONTAINER_VOLUMES += /etc/localtime:/etc/localtime:ro
+# Preserve DHCP evidence on the host, where generate_dump collects /var/log.
+# The live lease database remains container-local; this does not change lease lifetime.
+$(DOCKER_DHCP_SERVER)_CONTAINER_VOLUMES += /var/log/dhcp-server:/var/log/kea:rw
 
 $(DOCKER_DHCP_SERVER)_SERVICE_REQUIRES = config-setup
 $(DOCKER_DHCP_SERVER)_SERVICE_AFTER = swss syncd

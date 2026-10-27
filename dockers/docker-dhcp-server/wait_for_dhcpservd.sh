@@ -14,6 +14,8 @@ TIMEOUT=120
 for i in $(seq 1 $TIMEOUT); do
     if [ -f "$DHCPSERVD_READY_FLAG" ]; then
         logger -p daemon.info "wait_for_dhcpservd: dhcpservd is ready (flag file found after ${i}s)"
+        # Save the initial pool/class configuration even if no client gets a lease.
+        timeout --kill-after=1s 3s python3 /usr/bin/dhcp-diagnostics.py
         exit 0
     fi
     sleep 1

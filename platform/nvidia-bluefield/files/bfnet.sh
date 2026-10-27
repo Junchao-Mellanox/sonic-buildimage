@@ -38,11 +38,45 @@ stop()
 
 configure_midplane_iface()
 {
+    local read_rc set_rc error_fd error_file=/run/dpu-midplane-ip-error.$$
+    if [ -r /usr/local/lib/dpu-midplane-trace.sh ]; then
+        . /usr/local/lib/dpu-midplane-trace.sh
+    else
+        dpu_midplane_mark() { :; }
+    fi
+    dpu_midplane_mark bfnet-enter "action=${ACTION-} seqnum=${SEQNUM-} devpath=${DEVPATH-}"
     # Get the MAC address of the mgmt interface
-    mgmt_mac=$(cat /sys/devices/platform/MLNXBF17:00/net/*/address)
+    if { exec {error_fd}>"$error_file"; } 2>/dev/null; then
+        mgmt_mac=$(cat /sys/devices/platform/MLNXBF17:00/net/*/address 2>&$error_fd)
+        read_rc=$?
+        exec {error_fd}>&-
+        cat "$error_file" >&2
+    else
+        mgmt_mac=$(cat /sys/devices/platform/MLNXBF17:00/net/*/address)
+        read_rc=$?
+    fi
+    dpu_midplane_mark bfnet-source "read_rc=$read_rc expected=$mgmt_mac"
+    if [ -s "$error_file" ]; then
+        dpu_midplane_mark bfnet-source-error "stderr=$(head -c 512 "$error_file" | tr '\n\r' '  ')"
+    fi
 
-    # Create systemd-networkd configuration directory if it doesn't exist
-    ip link set dev $midplane_iface address $mgmt_mac
+    # Keep the stock command/arguments and return code, even if logging fails.
+    if { exec {error_fd}>"$error_file"; } 2>/dev/null; then
+        ip link set dev $midplane_iface address $mgmt_mac 2>&$error_fd
+        set_rc=$?
+        exec {error_fd}>&-
+        cat "$error_file" >&2
+    else
+        ip link set dev $midplane_iface address $mgmt_mac
+        set_rc=$?
+    fi
+    dpu_midplane_mark bfnet-result "set_rc=$set_rc expected=$mgmt_mac"
+    if [ -s "$error_file" ]; then
+        # Preserve the error in both local logs and the NPU console capture.
+        dpu_midplane_mark bfnet-error "stderr=$(head -c 512 "$error_file" | tr '\n\r' '  ')"
+    fi
+    rm -f "$error_file"
+    return "$set_rc"
 }
 
 case "$1" in

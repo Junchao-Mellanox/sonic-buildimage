@@ -1,0 +1,12 @@
+# SPDX-FileCopyrightText: NVIDIA CORPORATION & AFFILIATES
+# Copyright (c) 2026 NVIDIA CORPORATION & AFFILIATES. All rights reserved.
+# SPDX-License-Identifier: Apache-2.0
+/var/log/dpu-midplane.log
+{
+    size 1M
+    rotate 4
+    missingok
+    notifempty
+    compress
+    delaycompress
+}
