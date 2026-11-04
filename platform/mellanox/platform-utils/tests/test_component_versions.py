@@ -286,7 +286,8 @@ class TestOeFw:
         finally:
             get_component_rules.cache_clear()
 
-    @mock.patch('sonic_platform.device_data.DeviceDataManager.get_asic_count', return_value=1)
+    @mock.patch('mellanox_component_versions.main.get_device_data_manager',
+                return_value=mock.Mock(get_asic_count=mock.Mock(return_value=1)))
     @mock.patch('mellanox_component_versions.main.get_asic_type', return_value="mellanox")
     @mock.patch('mellanox_fw_manager.vmod.is_cpo_platform', return_value=True)
     @mock.patch('mellanox_fw_manager.vmod.get_running_versions', return_value=["95.10.0762"])
@@ -299,7 +300,8 @@ class TestOeFw:
             get_component_rules.cache_clear()
         mock_run.assert_not_called()
 
-    @mock.patch('sonic_platform.device_data.DeviceDataManager.get_asic_count', return_value=1)
+    @mock.patch('mellanox_component_versions.main.get_device_data_manager',
+                return_value=mock.Mock(get_asic_count=mock.Mock(return_value=1)))
     @mock.patch('mellanox_component_versions.main.get_asic_type', return_value="mellanox")
     @mock.patch('mellanox_fw_manager.vmod.is_cpo_platform', return_value=True)
     @mock.patch('mellanox_fw_manager.vmod.get_running_versions', return_value=[])

@@ -121,8 +121,9 @@ def get_device_data_manager():
     return DeviceDataManager
 
 
+@functools.cache
 def get_vmod():
-    """Imported lazily: only the CPO platforms need mellanox_fw_manager."""
+    """Imported lazily: the BMC has no mellanox_fw_manager."""
     from mellanox_fw_manager import vmod
     return vmod
 
