@@ -207,6 +207,10 @@ scripts/build_mirror_config.sh files/apt $CONFIGURED_ARCH $IMAGE_DISTRO
 sudo cp files/apt/sources.list.$CONFIGURED_ARCH $FILESYSTEM_ROOT/etc/apt/sources.list
 sudo cp files/apt/apt.conf.d/{81norecommends,apt-{clean,gzip-indexes,no-languages,timeout-n-retries},no-check-valid-until} $FILESYSTEM_ROOT/etc/apt/apt.conf.d/
 
+## Install root certificates
+sudo LANG=C chroot $FILESYSTEM_ROOT apt-get -o Acquire::https::Verify-Peer=false -y update
+sudo LANG=C chroot $FILESYSTEM_ROOT apt-get -o Acquire::https::Verify-Peer=false -y install ca-certificates
+
 ## Note: set lang to prevent locale warnings in your chroot
 sudo LANG=C chroot $FILESYSTEM_ROOT apt-get -y update
 sudo LANG=C chroot $FILESYSTEM_ROOT apt-get -y upgrade
@@ -319,7 +323,6 @@ echo '[INFO] Install docker'
 ## Otherwise Docker will fail to start
 sudo LANG=C chroot $FILESYSTEM_ROOT apt-get -y install apparmor
 sudo LANG=C chroot $FILESYSTEM_ROOT apt-get -y install apt-transport-https \
-                                                       ca-certificates \
                                                        curl
 if [[ $CONFIGURED_ARCH == armhf ]]; then
     # update ssl ca certificates for secure pem
@@ -429,7 +432,6 @@ sudo LANG=C DEBIAN_FRONTEND=noninteractive chroot $FILESYSTEM_ROOT apt-get -y in
     arping                  \
     net-tools               \
     bsdmainutils            \
-    ca-certificates         \
     i2c-tools               \
     efibootmgr              \
     usbutils                \
