@@ -1,0 +1,5 @@
+https://github.com/sonic-net/sonic-buildimage/pull/28596
+
+# Enhancement of gearboxutil and sonic-clear commands for gearbox on multi-asic platform
+# Restore the previous gearbox statistics and counter-clear behavior.
+https://github.com/sonic-net/sonic-utilities/pull/5110

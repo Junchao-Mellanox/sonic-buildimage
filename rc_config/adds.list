@@ -1,0 +1,40 @@
+https://github.com/nvidia-sonic/sonic-buildimage/pull/1144
+# Revert "Enable P4RT Docker build by default" (sonic-net/sonic-buildimage#29205)
+# REMOVED 2026-12-09: replaced by nvidia-sonic/sonic-buildimage#1505 after a conflict in the P4RT Makefile.
+
+# Disable the P4RT Docker build by default
+# Disable the default P4RT Docker build and keep explicit opt-in with `INCLUDE_P4RT=y`.
+https://github.com/nvidia-sonic/sonic-buildimage/pull/1505
+# [Mellanox] Enable warm-reboot on SN6600 (nvidia-sonic/sonic-buildimage@a70089cb4755)
+# REMOVED 2026-12-09: replaced by the warm reboot change for all nine SN6600 LD profiles.
+# Revert "Fec counters clear function (#4640)" (nvidia-sonic/sonic-utilities#210)
+# REMOVED 2026-12-15: retain upstream sonic-net/sonic-utilities#4640 from the new base.
+https://github.com/nvidia-sonic/sonic-buildimage/pull/1186
+https://github.com/nvidia-sonic/sonic-buildimage/pull/1328/changes/6215f0b8fe695c1f2d52ef9f6cd54ac12dcf2cf6
+https://github.com/sonic-net/sonic-buildimage/pull/30859
+https://github.com/nvidia-sonic/sonic-buildimage/pull/1500
+https://github.com/nvidia-sonic/sonic-buildimage/pull/1501
+
+# [Mellanox] Enable warm reboot on all SN6600 LD SKUs
+# Enable warm reboot on all nine hardware and SimX profiles after PR #1501 adds V448P16S2.
+https://github.com/keboliu/sonic-buildimage-nvidia/commit/0af33bacb732398f44c1d89d430e83709b0f1bae
+
+
+
+
+
+
+
+
+
+# [Mellanox] Rebase hw-management service unit patches to apply on hw-mgmt V.7.0070.2007 and later
+# Avoid patch conflicts when hw-management adds the BMC login service dependency.
+https://github.com/nvidia-sonic/sonic-buildimage/pull/1510
+
+# [portstat]: Read counters only for the interfaces given with -i
+# Reduce FEC histogram collection time after upstream PR #4640 routes it through portstat.
+https://github.com/sonic-net/sonic-utilities/pull/5126
+
+# [Mellanox] Build SDK kernel modules through DKMS
+# Build the SDK kernel modules against the SONiC image kernel headers.
+https://github.com/nvidia-sonic/sonic-buildimage/pull/1373
