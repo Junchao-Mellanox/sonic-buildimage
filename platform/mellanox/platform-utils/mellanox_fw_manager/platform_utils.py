@@ -26,16 +26,21 @@ import os
 import logging
 import subprocess
 import time
+from datetime import datetime
 from typing import Optional, List
+from . import mft_log
 
 
-def run_command(cmd: List[str], logger: logging.Logger = None, **kwargs) -> subprocess.CompletedProcess:
+@mft_log.passthrough
+def run_command(cmd: List[str], logger: logging.Logger = None, log_name: Optional[str] = None,
+                **kwargs) -> subprocess.CompletedProcess:
     """
     Execute a subprocess command with automatic logging.
 
     Args:
         cmd: Command and arguments as a list
         logger: Logger instance to use for logging. If None, uses root logger
+        log_name: MFT log (see mft_log) to record the full output in. If None, records nothing
         **kwargs: Additional arguments to pass to subprocess.run
 
     Returns:
@@ -44,12 +49,22 @@ def run_command(cmd: List[str], logger: logging.Logger = None, **kwargs) -> subp
     if logger is None:
         logger = logging.getLogger()
 
+    if log_name:
+        started = datetime.now().astimezone()
+        start_time = time.monotonic()
     try:
         logger.info(f"Executing: {' '.join(cmd)}")
-        return subprocess.run(cmd, **kwargs)
+        result = subprocess.run(cmd, **kwargs)
     except Exception as e:
+        if log_name:
+            mft_log.record_command(log_name, cmd, kwargs.get('env'), started, time.monotonic() - start_time,
+                                   error=e, logger=logger)
         logger.error(f"Failed to execute command {' '.join(cmd)}: {e}")
         raise
+    if log_name:
+        mft_log.record_command(log_name, cmd, kwargs.get('env'), started, time.monotonic() - start_time,
+                               result=result, logger=logger)
+    return result
 
 
 def _detect_platform() -> Optional[str]:

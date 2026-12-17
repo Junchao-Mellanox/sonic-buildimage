@@ -25,7 +25,7 @@ Handles firmware operations specific to Spectrum ASICs using mlxfwmanager.
 import re
 import subprocess
 from typing import Dict, Optional
-from . import vmod
+from . import mft_log, vmod
 from .firmware_base import FirmwareManagerBase, FW_ALREADY_UPDATED_FAILURE
 
 
@@ -59,6 +59,10 @@ class SpectrumFirmwareManager(FirmwareManagerBase):
     mfa_vmod_version = None
     vmod_skip_reason = "ASIC firmware check failed"
 
+    @property
+    def mft_log_name(self) -> str:
+        return mft_log.asic(self.asic_index)
+
     def _initialize_asic(self) -> None:
         super()._initialize_asic()
         self.vmod_supported = vmod.is_cpo_platform()
@@ -69,8 +73,8 @@ class SpectrumFirmwareManager(FirmwareManagerBase):
         if self.vmod_versions_read:
             return
         try:
-            self.hw_vmod_versions = vmod.get_hw_versions(self.pci_id)
-            self.mfa_vmod_version = vmod.get_mfa_version(self.fw_file, self.pci_id)
+            self.hw_vmod_versions = vmod.get_hw_versions(self.pci_id, log_name=self.mft_log_name)
+            self.mfa_vmod_version = vmod.get_mfa_version(self.fw_file, self.pci_id, log_name=self.mft_log_name)
         except Exception as e:
             # Left unknown, so it is reported and does not request a burn.
             self.logger.error(f"ASIC {self.asic_index}: failed to read the OE firmware version: {e}")
