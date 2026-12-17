@@ -77,6 +77,10 @@ wait_kvm_ready()
 apt-get install -y net-tools
 create_disk
 prepare_installer_disk
+if [ "$MLNX_KVM_IMAGE" = "yes" ]; then
+    # install_sonic.py mounts the installer disk by label
+    e2label $INSTALLER_DISK INSTALLER
+fi
 
 echo "Prepare memory for KVM build: $vs_build_prepare_mem"
 mount proc /proc -t proc || true
@@ -128,6 +132,13 @@ wait_kvm_ready
 }
 
 echo "to kill kvm:  sudo kill $kvm_pid"
+
+if [ "$MLNX_KVM_IMAGE" = "yes" ]; then
+    echo "Mellanox KVM build: use force image installation routine, skip SONiC boot"
+    ./install_sonic.py -f
+    kill $kvm_pid
+    exit 0
+fi
 
 ./install_sonic.py
 
