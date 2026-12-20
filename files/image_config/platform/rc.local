@@ -262,6 +262,31 @@ copy_bmc_json()
     fi
 }
 
+# sonic-kdump-config edits literal crashkernel= tokens in grub.cfg and cannot
+# evaluate GRUB variables, so flatten the temporary rules on first boot.
+persist_simx_crashkernel()
+{
+    local grub_cfg="$1" cmdline="$2" crashkernel range
+    local placeholder=' \$simx_crashkernel$'
+    [ -f "$grub_cfg" ] && [ -r "$cmdline" ] || return 0
+
+    # Only the rules immediately preceding the current image belong to it.
+    range=$(awk -v image=" loop=image-${SONIC_VERSION}/" '
+        /set simx_crashkernel="" # SimX kdump$/ { start = NR }
+        / # SimX kdump$/ { next }
+        start && index($0, image) && / \$simx_crashkernel$/ { print start "," NR; exit }
+        { start = 0 }
+    ' "$grub_cfg")
+    [ -n "$range" ] || return 0
+
+    crashkernel=$(tr '[:blank:]' '\n' < "$cmdline" |
+        grep -m1 -E '^crashkernel=[0-9A-Za-z,:@_-]+$') || crashkernel=""
+    sed -i "${range}{
+        / # SimX kdump$/d
+        s/$placeholder/${crashkernel:+ $crashkernel}/
+    }" "$grub_cfg"
+}
+
 #### Begin Main Body ####
 
 logger "SONiC version ${SONIC_VERSION} starting up..."
@@ -319,6 +344,8 @@ if [ -f $FIRST_BOOT_FILE ]; then
     if [ -z "$platform" ]; then
         firsttime_exit
     fi
+
+    persist_simx_crashkernel /host/grub/grub.cfg /proc/cmdline
 
     # Try to take old configuration saved during installation
     # and create a flag in /tmp/
