@@ -1,0 +1,14 @@
+{
+  "upstream_org": "sonic-net",
+  "upstream_repo": "sonic-buildimage",
+  "base_branch": "202611",
+  "base_commit": "",
+  "rc_branch": "202611_RC",
+  "rc_release": "",
+  "rc_org": "nvidia-sonic",
+  "rc_repo": "sonic-buildimage",
+  "token_ref": "GIT_ACCESS_KEY",
+  "request_tags": [],
+  "included_tags": [],
+  "approved_tags": []
+}

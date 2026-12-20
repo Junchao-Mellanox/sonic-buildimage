@@ -1,0 +1,5 @@
+https://github.com/sonic-net/sonic-buildimage/pull/28596
+
+# [Port Mirror][CLI] Add per-port sampled ERSPAN bindings and sFlow exclusion
+# (sonic-net/sonic-utilities#4985)
+# REMOVED 2026-12-08: revert dropped at request; the RC now carries the Port Mirror sampling change from the base, with sonic-swss#5073
