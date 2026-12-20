@@ -895,6 +895,8 @@ class Chassis(ChassisBase):
         to one port per virtual module (oe_id, els_id) by keeping only bank 0,
         since all banks of an OE share a single sx_core module.
         """
+        if not self.cpo_port_map:
+            return self._all_ports()
         return [port for port in self._all_ports() if self._is_port_poll_owner(port)]
 
     @staticmethod
