@@ -23,8 +23,8 @@
         <!-- Device MAC address  -->
         <device-mac-address>00:02:03:04:05:00</device-mac-address>
 
-        <!-- ISSU disabled -->
-        <issu-enabled>0</issu-enabled>
+        <!-- ISSU enabled -->
+        <issu-enabled>2</issu-enabled>
 
     </platform_info>
 </root>
