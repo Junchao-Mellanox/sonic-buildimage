@@ -164,6 +164,10 @@ class TestModuleInitializer:
             assert initializer.initialized_list[0]
         mock_wait_sysfs.assert_not_called()
 
+    def test_asic_ready_dir(self, mock_nv_syncd_shared_dirs):
+        _, asic_ready_dir = mock_nv_syncd_shared_dirs
+        assert asic_ready_dir == '/run/nv-syncd-shared/asic_ready'
+
     def test_is_initialization_owner(self):
         initializer = module_host_mgmt_initializer.ModuleHostMgmtInitializer()
         assert not initializer.is_initialization_owner()
