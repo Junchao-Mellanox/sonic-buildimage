@@ -895,13 +895,12 @@ class Chassis(ChassisBase):
         to one port per virtual module (oe_id, els_id) by keeping only bank 0,
         since all banks of an OE share a single sx_core module.
         """
-        if not self.cpo_port_map:
-            return self._all_ports()
         return [port for port in self._all_ports() if self._is_port_poll_owner(port)]
 
-    @staticmethod
-    def _is_port_poll_owner(port):
+    def _is_port_poll_owner(self, port):
         """Whether the port owns the poll fds of its sx_core module."""
+        if not self.cpo_port_map:
+            return True
         from . import cpo
         return not (isinstance(port, cpo.CpoPort) and port.bank_id != 0)
 

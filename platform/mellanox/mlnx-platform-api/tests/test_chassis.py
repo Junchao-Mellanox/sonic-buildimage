@@ -869,8 +869,6 @@ class TestChassis:
         service = self._make_sfp(16, 'asic0')
         chassis._cpo_list = banks + [None]
         chassis._sfp_list = [None] * 4 + [service]
-        chassis._cpo_port_map_inited = True
-        chassis._cpo_port_map = {port.sdk_index: port for port in banks}
 
         assert chassis.get_sfp_list_for_polling() == [banks[0], service]
 
