@@ -162,6 +162,15 @@ class Chassis(ChassisBase):
         utils.watch_shutdown_signals()
         self.poll_obj = None
         self.registered_fds = None
+        # Module host management mode: the registered fds that were not polled
+        # yet. Their first poll event is the dummy event of the SDK.
+        self._fds_before_first_poll = set()
+        # Ports whose presence node changed but read "present" again, a fast
+        # removal and insertion: the poll reports them removed, and the next
+        # call reports them inserted, so that xcvrd sees both changes.
+        self._deferred_insert_ports = set()
+        # Legacy mode: the module status last read for each polled port.
+        self._legacy_last_module_status = {}
         # The laser sources are polled through a poll object of their own. See
         # get_elsfp_change_event for why it cannot share the one above.
         self.els_poll_obj = None
@@ -774,6 +783,8 @@ class Chassis(ChassisBase):
         sysfs nodes without affecting other ASICs. Works for both module host
         management mode (3-tuple in registered_fds) and legacy mode (2-tuple).
         """
+        # The ASIC up starts the flow of these ports again
+        self._deferred_insert_ports.difference_update(self._asic_modules_dict.get(asic_id, ()))
         if not self.poll_obj or not self.registered_fds:
             return
 
@@ -787,6 +798,7 @@ class Chassis(ChassisBase):
             fd = item[1]
             if sdk_index not in sdk_indices:
                 continue
+            self._fds_before_first_poll.discard(fd)
             try:
                 self.poll_obj.unregister(fd)
             except (KeyError, ValueError, OSError):
@@ -812,7 +824,7 @@ class Chassis(ChassisBase):
                 continue
             try:
                 if host_mgmt:
-                    ModuleDetectionFlow.refresh_poll_obj(s, self.poll_obj, self.registered_fds)
+                    ModuleDetectionFlow.refresh_poll_obj(s, self.poll_obj, self.registered_fds, self._fds_before_first_poll)
                 else:
                     fd = s.get_fd_for_polling_legacy()
                     if fd is None:
@@ -820,6 +832,8 @@ class Chassis(ChassisBase):
                     self.poll_obj.register(fd, select.POLLERR | select.POLLPRI)
                     self.registered_fds[fd.fileno()] = (s, fd)
                     self.sfp_states_before_first_poll[s] = s.get_module_status()
+                    # The status read before the ASIC went down is not valid any more
+                    self._legacy_last_module_status.pop(s, None)
             except Exception as e:
                 logger.log_warning(f'Failed to enable polling for SFP {s.sdk_index}: {e}')
 
@@ -936,6 +950,7 @@ class Chassis(ChassisBase):
         if not self.poll_obj:
             self.poll_obj = select.poll()
             self.registered_fds = {}
+            self._fds_before_first_poll = set()
 
             # Skip SFPs whose ASIC is currently not ready -
             # their sysfs nodes may not exist or disappear.
@@ -961,6 +976,7 @@ class Chassis(ChassisBase):
                         return True, {'sfp': {}}
                     self.poll_obj.register(fd, select.POLLERR | select.POLLPRI)
                     self.registered_fds[fd.fileno()] = (s, fd, fd_type)
+                    self._fds_before_first_poll.add(fd)
 
             logger.log_debug(f'Registered SFP file descriptors for polling: {self.registered_fds}')
 
@@ -980,7 +996,26 @@ class Chassis(ChassisBase):
         error_dict = {}
         begin = time.monotonic()
         wait_ready_task = ModuleDetectionFlow.get_wait_ready_task()
-        
+
+        for s in self._deferred_insert_ports:
+            # the state changed since: nothing to insert
+            if s.state not in (sfp.STATE_NOT_PRESENT, sfp.STATE_FCP_NOT_PRESENT):
+                continue
+            s.processing_insert_event = True
+            ModuleDetectionFlow.on_event(s, sfp.EVENT_PRESENT)
+            if ModuleDetectionFlow.in_stable_state(s):
+                ModuleDetectionFlow.wait_sfp_eeprom_ready([s], 2)
+                s.fill_change_event(port_dict)
+                ModuleDetectionFlow.refresh_poll_obj(s, self.poll_obj, self.registered_fds, self._fds_before_first_poll)
+        self._deferred_insert_ports.clear()
+        if port_dict:
+            logger.log_notice(f'Sending SFP change event: {port_dict}, error event: {error_dict}')
+            self.reinit_sfps(port_dict)
+            return {
+                'sfp': port_dict,
+                'sfp_error': error_dict
+            }
+
         while True:
             iteration_begin = time.monotonic()
             has_read_error = False
@@ -1004,6 +1039,8 @@ class Chassis(ChassisBase):
                     has_read_error = True
                     continue
 
+                first_poll = fd in self._fds_before_first_poll
+                self._fds_before_first_poll.discard(fd)
                 if fd_type == SFP_SYSFS_INTERRUPT:
                     # CPO fault interrupt, already acked by the read above.
                     # Zero is the kernel's first-poll wake-up, not a fault.
@@ -1019,9 +1056,18 @@ class Chassis(ChassisBase):
 
                 # Detecting dummy event
                 if ModuleDetectionFlow.is_dummy_event(s, fd_type, fd_value):
-                    # Ignore dummy event for the first poll, assume SDK only provide 1 dummy event
-                    logger.log_debug(f'Ignore dummy event {fd_type}:{fd_value} for SFP {s.sdk_index}')
-                    continue
+                    if first_poll or fd_type not in ('hw_present', 'present') or fd_value != 1 or \
+                            s.state == sfp.STATE_RESETTING:
+                        # Ignore dummy event for the first poll, assume SDK only provide 1 dummy event
+                        logger.log_debug(f'Ignore dummy event {fd_type}:{fd_value} for SFP {s.sdk_index}')
+                        continue
+                    # The node changed after its first poll and reads 1 again:
+                    # the module went out and came back before it was read.
+                    # Report it removed now and inserted on the next call.
+                    logger.log_notice(f'SFP {s.sdk_index} {fd_type} changed but reads 1 again, '
+                                      f'handling it as removed and inserted')
+                    self._deferred_insert_ports.add(s)
+                    fd_value = 0
 
                 logger.log_notice(f'Got SFP event: index={s.sdk_index}, type={fd_type}, value={fd_value}')
                 if fd_type == 'hw_present':
@@ -1055,7 +1101,7 @@ class Chassis(ChassisBase):
                 if ModuleDetectionFlow.in_stable_state(s):
                     ModuleDetectionFlow.wait_sfp_eeprom_ready([s], 2)
                     s.fill_change_event(port_dict)
-                    ModuleDetectionFlow.refresh_poll_obj(s, self.poll_obj, self.registered_fds)
+                    ModuleDetectionFlow.refresh_poll_obj(s, self.poll_obj, self.registered_fds, self._fds_before_first_poll)
                 else:
                     logger.log_debug(f'SFP {s.sdk_index} does not reach stable state, state={s.state}')
                     
@@ -1077,7 +1123,7 @@ class Chassis(ChassisBase):
                 if ModuleDetectionFlow.in_stable_state(s):
                     ModuleDetectionFlow.wait_sfp_eeprom_ready([s], 2)
                     s.fill_change_event(port_dict)
-                    ModuleDetectionFlow.refresh_poll_obj(s, self.poll_obj, self.registered_fds)
+                    ModuleDetectionFlow.refresh_poll_obj(s, self.poll_obj, self.registered_fds, self._fds_before_first_poll)
                 else:
                     logger.log_error(f'SFP {sfp_index} failed to reach stable state, state={s.state}')
                     
@@ -1136,6 +1182,7 @@ class Chassis(ChassisBase):
                 self.poll_obj.register(fd, select.POLLERR | select.POLLPRI)
                 self.registered_fds[fd.fileno()] = (s, fd)
                 self.sfp_states_before_first_poll[s] = s.get_module_status()
+                self._legacy_last_module_status[s] = self.sfp_states_before_first_poll[s]
 
             logger.log_debug(f'Registered SFP file descriptors for polling: {self.registered_fds}')
             
@@ -1147,7 +1194,26 @@ class Chassis(ChassisBase):
         port_dict = {}
         error_dict = {}
         begin = time.monotonic()
-        
+
+        for s in self._deferred_insert_ports:
+            sfp_status = s.get_module_status()
+            self._legacy_last_module_status[s] = sfp_status
+            if sfp_status == sfp.SFP_STATUS_UNKNOWN:
+                continue
+            if sfp_status == sfp.SFP_STATUS_ERROR:
+                sfp_status, error_desc = s.get_error_info_from_sdk_error_type()
+                if error_desc:
+                    error_dict[s.index] = error_desc
+            port_dict[s.index] = sfp_status
+        self._deferred_insert_ports.clear()
+        if port_dict:
+            logger.log_notice(f'Sending SFP change event: {port_dict}, error event: {error_dict}')
+            self.reinit_sfps(port_dict)
+            return {
+                'sfp': port_dict,
+                'sfp_error': error_dict
+            }
+
         while True:
             iteration_begin = time.monotonic()
             has_read_error = False
@@ -1172,6 +1238,8 @@ class Chassis(ChassisBase):
                     continue
 
                 sfp_status = s.get_module_status()
+                last_status = self._legacy_last_module_status.get(s)
+                self._legacy_last_module_status[s] = sfp_status
 
                 if s in self.sfp_states_before_first_poll:
                     # Detecting dummy event
@@ -1181,6 +1249,14 @@ class Chassis(ChassisBase):
                         # Ignore dummy event for the first poll, assume SDK only provide 1 dummy event
                         logger.log_debug(f'Ignore dummy event {sfp_status} for SFP {s.sdk_index}')
                         continue
+                elif sfp_status == sfp.SFP_STATUS_INSERTED and last_status == sfp.SFP_STATUS_INSERTED:
+                    # The SDK notifies the node only when it changes: the module
+                    # went out, or into an error, and came back before it was
+                    # read. Report it removed now and inserted on the next call.
+                    logger.log_notice(f'SFP {s.sdk_index} present changed but the status reads '
+                                      f'{sfp_status} again, handling it as removed and inserted')
+                    self._deferred_insert_ports.add(s)
+                    sfp_status = sfp.SFP_STATUS_REMOVED
 
                 logger.log_notice(f'Got SFP event: index={s.sdk_index}, value={sfp_status}')
                 if sfp_status == sfp.SFP_STATUS_UNKNOWN:
