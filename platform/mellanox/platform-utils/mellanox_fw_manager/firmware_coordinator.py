@@ -25,9 +25,10 @@ including process management, error handling, and SONiC image integration.
 import os
 import logging
 import subprocess
-from typing import List
+from typing import List, Optional
 from multiprocessing import Queue
 
+from . import mft_log
 from .firmware_base import (
     FirmwareManagerError, FirmwareUpgradeError, FirmwareUpgradePartialError,
     UpgradeStatus, UpgradeStatusType
@@ -113,7 +114,7 @@ class FirmwareCoordinator:
         """
         self.logger.info("Starting MST with i2cdev")
         result = run_command(['/usr/bin/mst', 'start', '--with_i2cdev'],
-                             logger=self.logger, capture_output=True, text=True)
+                             logger=self.logger, log_name=self._mft_log_name(), capture_output=True, text=True)
         if result.returncode != 0:
             msg = f"MST start failed (rc={result.returncode}): {result.stderr}"
             if self.ignore_mst_start_failure:
@@ -126,9 +127,13 @@ class FirmwareCoordinator:
         """Stop the MST driver. Logs errors but does not raise."""
         self.logger.info("Stopping MST service")
         result = run_command(['/usr/bin/mst', 'stop'],
-                             logger=self.logger, capture_output=True, text=True)
+                             logger=self.logger, log_name=self._mft_log_name(), capture_output=True, text=True)
         if result.returncode != 0:
             self.logger.warning(f"MST stop failed (rc={result.returncode}): {result.stderr}")
+
+    def _mft_log_name(self) -> Optional[str]:
+        """The common MFT log, kept where the ASIC managers keep theirs."""
+        return mft_log.COMMON if any(manager.mft_log_name for manager in self.managers) else None
 
     def upgrade_firmware(self) -> None:
         """

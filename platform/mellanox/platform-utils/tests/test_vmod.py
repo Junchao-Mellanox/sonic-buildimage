@@ -300,7 +300,7 @@ class TestSpectrumVmodCompare:
 
     def test_up_to_date(self):
         assert self._manager().is_upgrade_required() is False
-        self.mock_hw.assert_called_once_with("0000:02:00.0")
+        self.mock_hw.assert_called_once_with("0000:02:00.0", log_name="asic0")
 
     def test_vmod_differs_requires_upgrade(self):
         assert self._manager(mfa="95.2020.0756").is_upgrade_required() is True
@@ -313,7 +313,7 @@ class TestSpectrumVmodCompare:
 
     def test_old_image_in_the_other_bank_requires_upgrade(self):
         # The OE was moved to 0768 and still has 0770 in the other bank.
-        self.mock_hw.side_effect = lambda pci_id: vmod.parse_hw_versions(
+        self.mock_hw.side_effect = lambda pci_id, log_name=None: vmod.parse_hw_versions(
             vmod_query(a='95.10.0768', b='95.10.0770', running='A'))
         assert self._manager(mfa="95_2020_0770-008").is_upgrade_required() is True
 
@@ -347,7 +347,7 @@ class TestSpectrumVmodCompare:
         manager.is_upgrade_required()
         manager.is_upgrade_required()
         self.mock_hw.assert_called_once()
-        self.mock_mfa.assert_called_once_with("/etc/mlnx/fw-SPC6.mfa", "0000:02:00.0")
+        self.mock_mfa.assert_called_once_with("/etc/mlnx/fw-SPC6.mfa", "0000:02:00.0", log_name="asic0")
 
     def test_init_reads_nothing(self):
         self._manager()

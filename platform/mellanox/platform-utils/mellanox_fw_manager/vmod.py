@@ -33,6 +33,7 @@ import tempfile
 from contextlib import contextmanager
 from typing import List, NamedTuple, Optional
 
+from . import mft_log
 from .platform_utils import run_command, _detect_platform
 
 FW_FILE_DIR = '/etc/mlnx'
@@ -60,9 +61,10 @@ class HwVersions(NamedTuple):
     boot: str  # what runs after the next ASIC reset
 
 
-def _query(cmd: List[str]) -> str:
+@mft_log.passthrough
+def _query(cmd: List[str], log_name: Optional[str] = None) -> str:
     """Run a flint/mlxfwmanager query; stdout, or '' on failure."""
-    result = run_command(cmd, logger=logger, capture_output=True, text=True)
+    result = run_command(cmd, logger=logger, log_name=log_name, capture_output=True, text=True)
     if result.returncode != 0:
         logger.warning(f"{' '.join(cmd)} failed (rc={result.returncode}): {result.stderr}")
         return ''
@@ -107,15 +109,15 @@ def parse_file_version(output: str) -> Optional[str]:
     return match.group(1) if match else None
 
 
-def get_hw_versions(pci_id: str) -> Optional[HwVersions]:
+def get_hw_versions(pci_id: str, log_name: Optional[str] = None) -> Optional[HwVersions]:
     """OE versions on the hardware, or None if they can't be read."""
     return parse_hw_versions(_query(['flint', '-d', pci_id, '--vmod',
-                                     '--downstream_device_ids', str(VMOD_ID), 'q']))
+                                     '--downstream_device_ids', str(VMOD_ID), 'q'], log_name))
 
 
-def get_mfa_version(mfa_file: str, pci_id: str) -> Optional[str]:
+def get_mfa_version(mfa_file: str, pci_id: str, log_name: Optional[str] = None) -> Optional[str]:
     """The VMOD component version in the MFA package for this ASIC's PSID."""
-    psid = _PSID_RE.search(_query(['flint', '-d', pci_id, 'q']))
+    psid = _PSID_RE.search(_query(['flint', '-d', pci_id, 'q'], log_name))
     if not psid:
         return None
     try:
@@ -131,7 +133,7 @@ def get_mfa_version(mfa_file: str, pci_id: str) -> Optional[str]:
     with _cache_lock():
         cache = _load_cache()
         if key not in cache:
-            version = _extract_mfa_version(mfa_file, psid.group(1))
+            version = _extract_mfa_version(mfa_file, psid.group(1), log_name)
             if not version:
                 return None
             # Keep only this MFA's entries, so the cache doesn't grow with every
@@ -164,13 +166,13 @@ def _cache_lock():
             os.close(fd)
 
 
-def _extract_mfa_version(mfa_file: str, psid: str) -> Optional[str]:
+def _extract_mfa_version(mfa_file: str, psid: str, log_name: Optional[str] = None) -> Optional[str]:
     with tempfile.TemporaryDirectory() as tmp_dir:
         fwpkg = os.path.join(tmp_dir, 'fw.fwpkg')
-        _query(['mlxfwmanager', '-i', mfa_file, '--psid', psid, '-extract', '--extract-file', fwpkg])
+        _query(['mlxfwmanager', '-i', mfa_file, '--psid', psid, '-extract', '--extract-file', fwpkg], log_name)
         if not os.path.exists(fwpkg):
             return None
-        return parse_file_version(_query(['flint', '-i', fwpkg, '--component_type', 'VMOD', 'q']))
+        return parse_file_version(_query(['flint', '-i', fwpkg, '--component_type', 'VMOD', 'q'], log_name))
 
 
 def _load_cache() -> dict:

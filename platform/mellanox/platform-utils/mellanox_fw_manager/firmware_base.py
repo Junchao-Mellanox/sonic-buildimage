@@ -34,6 +34,7 @@ from abc import ABC, abstractmethod
 from enum import Enum
 from typing import List, Dict, Optional, Tuple, Any
 from multiprocessing import Process, Queue
+from . import mft_log
 from .platform_utils import run_command
 
 EXIT_SUCCESS = 0
@@ -106,6 +107,9 @@ class UpgradeStatus:
 
 class FirmwareManagerBase(Process):
     """Base firmware manager class for a single ASIC, running in its own process."""
+
+    # MFT log (see mft_log) of this ASIC's commands; None records none.
+    mft_log_name: Optional[str] = None
 
     def __init__(self, asic_index: int, pci_id: str,
                  fw_bin_path: str = None, verbose: bool = False, clear_semaphore: bool = False,
@@ -413,6 +417,7 @@ class FirmwareManagerBase(Process):
             env['FW_COMPS_DEBUG'] = '1'
         return env
 
+    @mft_log.passthrough
     def _run_command(self, cmd: List[str], **kwargs) -> subprocess.CompletedProcess:
         """
         Execute a subprocess command with automatic logging.
@@ -424,7 +429,7 @@ class FirmwareManagerBase(Process):
         Returns:
             CompletedProcess instance from subprocess.run
         """
-        return run_command(cmd, logger=self.logger, **kwargs)
+        return run_command(cmd, logger=self.logger, log_name=self.mft_log_name, **kwargs)
 
     def clear_semaphore(self) -> bool:
         """
