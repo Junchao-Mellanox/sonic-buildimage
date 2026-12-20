@@ -27,7 +27,6 @@
 try:
     from sonic_platform_base.chassis_base import ChassisBase
     from sonic_py_common.logger import Logger
-    from .inotify_helper import InotifyEventHelper
     from collections import defaultdict
     import os
     from sonic_py_common import device_info
@@ -36,18 +35,15 @@ try:
     from .utils import build_cpo_service_port_map
     from .utils import extract_RJ45_ports_index
     from .utils import extract_asic_id_map
+    from . import module_event
     from . import module_host_mgmt_initializer
     from . import utils
     from .device_data import DeviceDataManager
-    from .module_detection_flow import ModuleDetectionFlow
-    from .module_sysfs import SFP_SYSFS_INTERRUPT
     from .sed_mgmt import SedMgmt
     import re
-    import select
     import sys
     import threading
     import time
-    from datetime import datetime
     from pathlib import Path
 except ImportError as e:
     raise ImportError (str(e) + "- required module not found")
@@ -72,8 +68,6 @@ REBOOT_TYPE_KEXEC_PATTERN_WARM = ".*SONIC_BOOT_TYPE=(warm|fastfast).*"
 REBOOT_TYPE_KEXEC_PATTERN_FAST = ".*SONIC_BOOT_TYPE=(fast|fast-reboot).*"
 
 SYS_DISPLAY = "SYS_DISPLAY"
-MALFUNCTION_SYSFS_READ_ERROR_DELAY_SECS = 1
-MALFUNCTION_SYSFS_READ_ERROR_MIN_SLEEP_SECS = 0.5
 
 # Global logger class instance
 logger = Logger()
@@ -150,7 +144,6 @@ class Chassis(ChassisBase):
         # Mapping asic ID to list of SFP indices
         # values are set of SFP indices to not have sfp duplications per asic
         self._asic_modules_dict = defaultdict(set)
-        self._last_asic_ready_states = {}
 
         self._num_npus = device_info.get_num_npus()
 
@@ -160,26 +153,14 @@ class Chassis(ChassisBase):
 
         self.module_host_mgmt_initializer = module_host_mgmt_initializer.ModuleHostMgmtInitializer()
         utils.watch_shutdown_signals()
-        self.poll_obj = None
-        self.registered_fds = None
-        # Module host management mode: the registered fds that were not polled
-        # yet. Their first poll event is the dummy event of the SDK.
-        self._fds_before_first_poll = set()
-        # Ports whose presence node changed but read "present" again, a fast
-        # removal and insertion: the poll reports them removed, and the next
-        # call reports them inserted, so that xcvrd sees both changes.
-        self._deferred_insert_ports = set()
-        # Legacy mode: the module status last read for each polled port.
-        self._legacy_last_module_status = {}
-        # The laser sources are polled through a poll object of their own. See
-        # get_elsfp_change_event for why it cannot share the one above.
-        self.els_poll_obj = None
-        self.els_registered_fds = None
-        self.els_states_before_first_poll = None
-
-        # Constructed once the CPO interrupt nodes are registered for
-        # polling. None until then; a FaultIndicationTask thread after.
-        self._fault_indication_task = None
+        # Module change events: one poller, one observer per xcvrd task.
+        self._module_event_observers = {module_event.SFP_KEY: module_event.ModuleEventObserver(module_event.SFP_KEY)}
+        if self.cpo_port_map:
+            self._module_event_observers[module_event.CPO_KEY] = module_event.ModuleEventObserver(module_event.CPO_KEY)
+        self._module_event_start_lock = threading.Lock()
+        self._module_event_poller = None
+        self._host_startup_done = False
+        self._module_event_poller_retry_at = 0
 
         self._bmc = None
         self._bmc_data = None
@@ -604,8 +585,26 @@ class Chassis(ChassisBase):
         self.wait_sfp_ready_for_use()
 
     def sfp_wait_ready_and_initialize(self):
-        if DeviceDataManager.is_module_host_management_mode():
-            self.module_host_mgmt_initializer.initialize(self)
+        # During xcvrd startup, the main thread discovers ports through
+        # get_sfp() or get_cpo() and takes the software- or firmware-management
+        # initialization branch below because the poller has yet to start.
+        # Only after discovery returns can SfpStateUpdateTask call
+        # get_change_event() or CpoStateUpdateTask call get_elsfp_change_event()
+        # and start the poller. The initial readiness wait therefore finishes
+        # before poller startup can begin.
+        if self._module_event_poller is not None:
+            # Runtime recovery belongs to the poller. An observer can look up
+            # a port while its ASIC is down without repeating the readiness wait.
+            self.initialize_sfp()
+        elif DeviceDataManager.is_module_host_management_mode():
+            # Only the first inventory lookup owns startup. If later lookups
+            # initialize late modules, the poller loses their insertion events.
+            with self._module_event_start_lock:
+                if self._module_event_poller is None and not self._host_startup_done:
+                    self.module_host_mgmt_initializer.initialize(self)
+                    self._host_startup_done = True
+                else:
+                    self.initialize_sfp()
         else:
             self.sfp_wait_ready_and_initialize_legacy()
 
@@ -727,17 +726,6 @@ class Chassis(ChassisBase):
             return SfpBase.SFP_PORT_TYPE_BIT_RJ45
         raise NotImplementedError
 
-    def capture_current_asic_states(self, dir_path, filenames):
-        states = {}
-        for name in filenames:
-            path = os.path.join(dir_path, name)
-            try:
-                with open(path) as f:
-                    states[name] = f.read().strip()
-            except FileNotFoundError:
-                states[name] = None
-        return states
-
     def get_change_event(self, timeout=0):
         """
         Returns a nested dictionary containing all devices which have
@@ -745,7 +733,7 @@ class Chassis(ChassisBase):
 
         Args:
             timeout: Timeout in milliseconds (optional). If timeout == 0,
-                this method will block until a change is detected.
+                this method waits until a change is detected or shutdown begins.
 
         Returns:
             (bool, dict):
@@ -760,136 +748,95 @@ class Chassis(ChassisBase):
                   Ex. {'fan':{'0':'0', '2':'1'}, 'sfp':{'11':'0'}}
                       indicates that fan 0 has been removed, fan 2
                       has been inserted and sfp 11 has been removed.
+                  The CPO ports are reported by get_elsfp_change_event instead.
         """
-        self.sfp_wait_ready_and_initialize()
+        return True, self._wait_module_events(module_event.SFP_KEY, timeout)
 
-        # if asic becomes not available, generate not present events for its modules and add to change_events_dict
-        asic_events_dict = self.get_asic_change_event(timeout=500)
+    def get_elsfp_change_event(self, timeout=0):
+        """Change events for the CPO ports.
 
-        if DeviceDataManager.is_module_host_management_mode():
-            change_events_dict = self.get_change_event_for_module_host_management_mode(timeout)
-        else:
-            change_events_dict = self.get_change_event_legacy(timeout)
+        Args:
+            timeout: Timeout in milliseconds. 0 waits until a change or shutdown.
 
-        if asic_events_dict:
-            change_events_dict.setdefault('sfp', {}).update(asic_events_dict)
-        return True, change_events_dict
-    
-    def _disable_polling_for_asic(self, asic_id):
+        Returns:
+            (bool, dict): always True, and {'elsfp': {port_index: status}} naming
+                the CPO ports that changed, plus {'elsfp_error': {port_index:
+                description}} for the ones that report an error.
         """
-        Remove SFP fds of the received asic from self.poll_obj.
+        return True, self._wait_module_events(module_event.CPO_KEY, timeout)
 
-        Called when an ASIC transitions to not-ready so we stop polling its
-        sysfs nodes without affecting other ASICs. Works for both module host
-        management mode (3-tuple in registered_fds) and legacy mode (2-tuple).
-        """
-        # The ASIC up starts the flow of these ports again
-        self._deferred_insert_ports.difference_update(self._asic_modules_dict.get(asic_id, ()))
-        if not self.poll_obj or not self.registered_fds:
-            return
-
-        sdk_indices = {s.sdk_index for s in self._asic_modules_dict.get(asic_id, ())}
-        if not sdk_indices:
-            return
-        for fileno, item in list(self.registered_fds.items()):
-            # item = (sfp_object, fd) in legacy mode,
-            #        or (sfp_object, fd, fd_type) in module host management mode.
-            sdk_index = item[0].sdk_index
-            fd = item[1]
-            if sdk_index not in sdk_indices:
-                continue
-            self._fds_before_first_poll.discard(fd)
+    def _ensure_module_event_poller(self):
+        """Return the running poller or start it when an attempt is due."""
+        with self._module_event_start_lock:
+            previous = self._module_event_poller
+            if utils.get_shutdown_event().is_set():
+                return None
+            if previous is not None:
+                if previous.error is None:
+                    return previous
+                if previous.is_alive():
+                    return None
+            now = time.monotonic()
+            if now < self._module_event_poller_retry_at:
+                return None
+            self._module_event_poller_retry_at = now + module_event.POLLER_START_RETRY_SECS
+            poller = None
             try:
-                self.poll_obj.unregister(fd)
-            except (KeyError, ValueError, OSError):
-                pass
-            try:
-                fd.close()
-            except OSError:
-                pass
-            self.registered_fds.pop(fileno, None)
+                poller = module_event.ModuleEventPoller.create(self, self._module_event_observers)
+                if previous is not None:
+                    poller.recover_from(previous)
+                self._module_event_poller = poller
+                poller.start()
+            except Exception as error:
+                logger.log_error(f'Failed to start module event poller: {error!r}')
+                self._module_event_poller = previous
+                if poller is not None:
+                    try:
+                        poller.close()
+                    except Exception as cleanup_error:
+                        logger.log_error(f'Failed to clean up module event poller: {cleanup_error!r}')
+                return None
+            return poller
 
-    def _enable_polling_for_asic(self, asic_id):
-        """Re-register polling fds for SFPs of an ASIC that just became ready.
+    @staticmethod
+    def _next_poll_wait_s(deadline):
+        wait_s = module_event.MAX_POLL_WAIT_MS / 1000
+        if deadline is None:
+            return wait_s
+        return min(wait_s, max(0, deadline - time.monotonic()))
 
-        Host-mgmt mode: ModuleDetectionFlow.refresh_poll_obj picks the right fds
-        for the SFP's current state (FW vs SW control). Legacy mode: register the
-        'present' fd as a 2-tuple, like the initial registration block does.
-        """
-        if not self.poll_obj:
-            return
-        host_mgmt = DeviceDataManager.is_module_host_management_mode()
-        for s in self._asic_modules_dict.get(asic_id, ()):
-            if not self._is_port_poll_owner(s):
-                continue
-            try:
-                if host_mgmt:
-                    ModuleDetectionFlow.refresh_poll_obj(s, self.poll_obj, self.registered_fds, self._fds_before_first_poll)
-                else:
-                    fd = s.get_fd_for_polling_legacy()
-                    if fd is None:
-                        continue
-                    self.poll_obj.register(fd, select.POLLERR | select.POLLPRI)
-                    self.registered_fds[fd.fileno()] = (s, fd)
-                    self.sfp_states_before_first_poll[s] = s.get_module_status()
-                    # The status read before the ASIC went down is not valid any more
-                    self._legacy_last_module_status.pop(s, None)
-            except Exception as e:
-                logger.log_warning(f'Failed to enable polling for SFP {s.sdk_index}: {e}')
+    def _wait_module_events(self, key, timeout):
+        """Start the poller on the first request, then wait for the caller's module changes."""
+        shutdown_event = utils.get_shutdown_event()
+        empty = {key: {}}
+        if shutdown_event.is_set():
+            return empty
 
-    def get_asic_change_event(self, timeout=500):
-        changes = {}
-        asic_count = DeviceDataManager.get_asic_count()
-        asic_ready_dir = "/var/run/hw-management/config"
-        filenames = {f"asic{asic_index}_ready" for asic_index in range(1, asic_count + 1)}
+        observer = self._module_event_observers.get(key)
+        if observer is None:
+            logger.log_error(f'Module event observer is missing for {key}')
+            return empty
 
-        asic_ready_watcher = InotifyEventHelper(asic_ready_dir, filenames)
-        changed_paths = asic_ready_watcher.wait_for_events(timeout)
-        after_states = self.capture_current_asic_states(asic_ready_dir, filenames)
-        if len(self._last_asic_ready_states) != 0:
-            # capture changes that happened before/after the event watcher started
-            for name in filenames:
-                if self._last_asic_ready_states[name] != after_states[name]:
-                    changed_paths.append(os.path.join(asic_ready_dir, name))
+        deadline = None if timeout == 0 else time.monotonic() + timeout / 1000
+        poller = self._ensure_module_event_poller()
+        if poller is None or poller.error is not None:
+            # Poller is unavailable; pace repeated calls before returning empty.
+            wait_s = self._next_poll_wait_s(deadline)
+            if wait_s > 0:
+                shutdown_event.wait(wait_s)
+            return empty
 
-        self._last_asic_ready_states = after_states
-
-        # wait_ready_task only exists in module host management mode
-        if changed_paths and DeviceDataManager.is_module_host_management_mode():
-            wait_ready_task = ModuleDetectionFlow.get_wait_ready_task()
-        else:
-            wait_ready_task = None
-
-        for path in changed_paths:
-            name = os.path.basename(path)
-            asic_index = int(name.split("asic")[1].split("_")[0]) - 1
-            asic_id = f'asic{asic_index}'
-            sfp_set = self._asic_modules_dict.get(asic_id, set())
-            if not os.path.exists(path) or utils.read_int_from_file(path) == 0:
-                # asic becomes not available: emit removal events for its modules,
-                # cancel any pending reset waits, and unregister its polling fds
-                value = '0'
-                ready_asic_val = False
-                if wait_ready_task is not None:
-                    for s in sfp_set:
-                        wait_ready_task.cancel_wait(s.sdk_index)
-                self._disable_polling_for_asic(asic_id)
-            else:
-                value = '1'
-                ready_asic_val = True
-                self._enable_polling_for_asic(asic_id)
-            self.module_host_mgmt_initializer.set_asic_ready_value(asic_index, ready_asic_val)
-            # The change event dict is keyed by the 1-based physical port index,
-            # which is not sdk_index + 1 on a CPO platform: the banks of an OE
-            # share one sdk_index, and the service port follows the OEs in SDK
-            # numbering but the CPO ports in front panel numbering.
-            for s in sfp_set:
-                changes[str(s.index)] = value
-
-        return changes
+        while not shutdown_event.is_set() and poller.error is None:
+            wait_s = self._next_poll_wait_s(deadline)
+            events = observer.read_events(wait_s)
+            if events is not None and not shutdown_event.is_set() and poller.error is None:
+                return events
+            if deadline is not None and time.monotonic() >= deadline:
+                break
+        return empty
 
     def get_sfp_list_for_polling(self):
-        """Build the SFP list used to register poll fds in module-host mode.
+        """The ports that own the module nodes, one per sx_core module.
 
         Non-CpoPort entries are kept in list order. CpoPort entries are collapsed
         to one port per virtual module (oe_id, els_id) by keeping only bank 0,
@@ -899,578 +846,10 @@ class Chassis(ChassisBase):
 
     def _is_port_poll_owner(self, port):
         """Whether the port owns the poll fds of its sx_core module."""
-        if not self.cpo_port_map:
-            return True
-        from . import cpo
-        return not (isinstance(port, cpo.CpoPort) and port.bank_id != 0)
-
-    def _ensure_fault_indication_task(self):
-        """Start FaultIndicationTask unless it is already running.
-
-        Starting it must not wait for an interrupt: the task's lane-code
-        sweep is what reports a fault whose interrupt went missing, and a
-        vModule whose very first interrupt is the one lost would otherwise
-        have nothing running to notice it.
-        """
-        if self._fault_indication_task is None:
-            from . import fault_indication_task
-            self._fault_indication_task = fault_indication_task.FaultIndicationTask(self)
-            self._fault_indication_task.start()
-
-    def _enqueue_cpo_fault_interrupt(self, cpo_port, arrival_time):
-        """Hand a CPO fault-interrupt assertion off to FaultIndicationTask.
-
-        Args:
-            cpo_port: the CpoPort whose interrupt fd fired.
-            arrival_time: datetime.datetime (UTC) captured at the moment
-                chassis observed the fault.
-        """
-        self._ensure_fault_indication_task()
-        self._fault_indication_task.enqueue_interrupt(cpo_port, arrival_time)
-
-    def get_change_event_for_module_host_management_mode(self, timeout):
-        """Get SFP change event when module host management mode is enabled.
-
-        Args:
-            timeout: Timeout in milliseconds (optional). If timeout == 0,
-                this method will block until a change is detected.
-
-        Returns:
-            dict:
-                - A nested dictionary where key is a device type,
-                  value is a dictionary with key:value pairs in the format of
-                  {'device_id':'device_event'},
-                  where device_id is the device ID for this device and
-                        device_event,
-                             status='1' represents device inserted,
-                             status='0' represents device removed.
-                  Ex. {'fan':{'0':'0', '2':'1'}, 'sfp':{'11':'0'}}
-                      indicates that fan 0 has been removed, fan 2
-                      has been inserted and sfp 11 has been removed.
-        """
-        if not self.poll_obj:
-            self.poll_obj = select.poll()
-            self.registered_fds = {}
-            self._fds_before_first_poll = set()
-
-            # Skip SFPs whose ASIC is currently not ready -
-            # their sysfs nodes may not exist or disappear.
-            not_ready_sdk_indices = set()
-            if self._last_asic_ready_states:
-                for i in range(DeviceDataManager.get_asic_count()):
-                    state = self._last_asic_ready_states.get(f"asic{i + 1}_ready")
-                    if state is None or state == '0':
-                        not_ready_sdk_indices.update(
-                            s.sdk_index for s in self._asic_modules_dict.get(f"asic{i}", ())
-                        )
-
-            sfp_list_for_polling = self.get_sfp_list_for_polling()
-            for s in sfp_list_for_polling:
-                if s.sdk_index in not_ready_sdk_indices:
-                    continue
-                fds = ModuleDetectionFlow.get_fds_for_poling(s)
-                for fd_type, fd in fds.items():
-                    if fd is None:
-                        self.poll_obj = None
-                        self.registered_fds = {}
-                        logger.log_warning('SFPs are not initialized, too early to get change event')
-                        return {'sfp': {}}
-                    self.poll_obj.register(fd, select.POLLERR | select.POLLPRI)
-                    self.registered_fds[fd.fileno()] = (s, fd, fd_type)
-                    self._fds_before_first_poll.add(fd)
-
-            logger.log_debug(f'Registered SFP file descriptors for polling: {self.registered_fds}')
-
-            # An interrupt node among the fds means this is a CPO platform and
-            # fault reporting is now our responsibility, whether or not any
-            # fault ever raises an interrupt we actually receive.
-            if any(fd_type == SFP_SYSFS_INTERRUPT
-                   for _, _, fd_type in self.registered_fds.values()):
-                self._ensure_fault_indication_task()
-                    
-        from . import sfp
-        
-        wait_forever = (timeout == 0)
-        # poll timeout should be no more than 1000ms to ensure fast shutdown flow
-        timeout = 1000.0 if timeout >= 1000 else float(timeout)
-        port_dict = {}
-        error_dict = {}
-        begin = time.monotonic()
-        wait_ready_task = ModuleDetectionFlow.get_wait_ready_task()
-
-        for s in self._deferred_insert_ports:
-            # the state changed since: nothing to insert
-            if s.state not in (sfp.STATE_NOT_PRESENT, sfp.STATE_FCP_NOT_PRESENT):
-                continue
-            s.processing_insert_event = True
-            ModuleDetectionFlow.on_event(s, sfp.EVENT_PRESENT)
-            if ModuleDetectionFlow.in_stable_state(s):
-                ModuleDetectionFlow.wait_sfp_eeprom_ready([s], 2)
-                s.fill_change_event(port_dict)
-                ModuleDetectionFlow.refresh_poll_obj(s, self.poll_obj, self.registered_fds, self._fds_before_first_poll)
-        self._deferred_insert_ports.clear()
-        if port_dict:
-            logger.log_notice(f'Sending SFP change event: {port_dict}, error event: {error_dict}')
-            self.reinit_sfps(port_dict)
-            return {
-                'sfp': port_dict,
-                'sfp_error': error_dict
-            }
-
-        while True:
-            iteration_begin = time.monotonic()
-            has_read_error = False
-            fds_events = self.poll_obj.poll(timeout)
-            for fileno, _ in fds_events:
-                if fileno not in self.registered_fds:
-                    logger.log_error(f'Unknown file no {fileno} from poll event, registered files are {self.registered_fds}')
-                    continue
-
-                s, fd, fd_type = self.registered_fds[fileno]
-                try:
-                    fd.seek(0)
-                except OSError as e:
-                    logger.log_warning(f'Failed to seek file {fd_type} for SFP {s.get_sdk_index()}: {e}')
-                    has_read_error = True
-                    continue
-                try:
-                    fd_value = int(fd.read().strip())
-                except (OSError, IOError, ValueError) as e:
-                    logger.log_warning(f'Failed to read value from file {fd_type} for SFP {s.sdk_index}: {e}')
-                    has_read_error = True
-                    continue
-
-                first_poll = fd in self._fds_before_first_poll
-                self._fds_before_first_poll.discard(fd)
-                if fd_type == SFP_SYSFS_INTERRUPT:
-                    # CPO fault interrupt, already acked by the read above.
-                    # Zero is the kernel's first-poll wake-up, not a fault.
-                    if fd_value != 0:
-                        self._enqueue_cpo_fault_interrupt(s, datetime.utcnow())
-                    else:
-                        # Also reached when a second fault on this vModule was
-                        # consumed by the read that serviced the first, which
-                        # drops it. FaultIndicationTask's lane-code sweep is
-                        # what recovers it; log so that path is visible.
-                        logger.log_debug(f'CPO fault interrupt for SFP {s.sdk_index} read back 0, nothing enqueued')
-                    continue
-
-                # Detecting dummy event
-                if ModuleDetectionFlow.is_dummy_event(s, fd_type, fd_value):
-                    if first_poll or fd_type not in ('hw_present', 'present') or fd_value != 1 or \
-                            s.state == sfp.STATE_RESETTING:
-                        # Ignore dummy event for the first poll, assume SDK only provide 1 dummy event
-                        logger.log_debug(f'Ignore dummy event {fd_type}:{fd_value} for SFP {s.sdk_index}')
-                        continue
-                    if fd_type == 'hw_present':
-                        # The node changed after its first poll and reads 1 again:
-                        # the module went out and came back before it was read.
-                        # Report it removed now and inserted on the next call.
-                        logger.log_notice(f'SFP {s.sdk_index} {fd_type} changed but reads 1 again, '
-                                          f'handling it as removed and inserted')
-                        self._deferred_insert_ports.add(s)
-                        fd_value = 0
-                    # else: a firmware control module recovered from an error,
-                    # which the 'present' branch below reports as inserted
-
-                logger.log_notice(f'Got SFP event: index={s.sdk_index}, type={fd_type}, value={fd_value}')
-                if fd_type == 'hw_present':
-                    # event could be EVENT_NOT_PRESENT or EVENT_PRESENT
-                    event = sfp.EVENT_NOT_PRESENT if fd_value == 0 else sfp.EVENT_PRESENT
-                    if fd_value == 1:
-                        s.processing_insert_event = True
-                    ModuleDetectionFlow.on_event(s, event)
-                elif fd_type == 'present':
-                    if str(fd_value) == sfp.SFP_STATUS_ERROR:
-                        # FW control cable got an error, no need trigger state machine
-                        sfp_status, error_desc = s.get_error_info_from_sdk_error_type()
-                        port_dict[s.index] = sfp_status
-                        if error_desc: 
-                            error_dict[s.index] = error_desc
-                        continue
-                    elif str(fd_value) == sfp.SFP_STATUS_INSERTED:
-                        # FW control cable got present, only case is that the cable is recovering
-                        # from an error. FW control cable has no transition from "Not Present" to "Present"
-                        # because "Not Present" cable is always "software control" and should always poll
-                        # hw_present sysfs instead of present sysfs.
-                        port_dict[s.index] = sfp.SFP_STATUS_INSERTED
-                        continue
-                    else:
-                        ModuleDetectionFlow.on_event(s, sfp.EVENT_NOT_PRESENT)
-                else:
-                    # event could be EVENT_POWER_GOOD or EVENT_POWER_BAD
-                    event = sfp.EVENT_POWER_BAD if fd_value == 0 else sfp.EVENT_POWER_GOOD
-                    ModuleDetectionFlow.on_event(s, event)
-                    
-                if ModuleDetectionFlow.in_stable_state(s):
-                    ModuleDetectionFlow.wait_sfp_eeprom_ready([s], 2)
-                    s.fill_change_event(port_dict)
-                    ModuleDetectionFlow.refresh_poll_obj(s, self.poll_obj, self.registered_fds, self._fds_before_first_poll)
-                else:
-                    logger.log_debug(f'SFP {s.sdk_index} does not reach stable state, state={s.state}')
-                    
-            ready_sfp_set = wait_ready_task.get_ready_set()
-            sfp_list_for_polling = self.get_sfp_list_for_polling()
-            for sfp_index in ready_sfp_set:
-                s = sfp_list_for_polling[sfp_index]
-                # Defensive guard: a stale wait_ready_task entry for an SFP
-                # whose ASIC is no longer ready would crash refresh_poll_obj
-                # when get_fd() returns None for missing sysfs nodes.
-                asic_index = int(s.asic_id.replace('asic', ''))
-                ready_path = f"/var/run/hw-management/config/asic{asic_index + 1}_ready"
-                if not os.path.exists(ready_path) or utils.read_int_from_file(ready_path) == 0:
-                    logger.log_info(
-                        f'SFP {sfp_index} ready event ignored: ASIC {asic_index} became not ready'
-                    )
-                    continue
-                ModuleDetectionFlow.on_event(s, sfp.EVENT_RESET_DONE)
-                if ModuleDetectionFlow.in_stable_state(s):
-                    ModuleDetectionFlow.wait_sfp_eeprom_ready([s], 2)
-                    s.fill_change_event(port_dict)
-                    ModuleDetectionFlow.refresh_poll_obj(s, self.poll_obj, self.registered_fds, self._fds_before_first_poll)
-                else:
-                    logger.log_error(f'SFP {sfp_index} failed to reach stable state, state={s.state}')
-                    
-            if port_dict:
-                logger.log_notice(f'Sending SFP change event: {port_dict}, error event: {error_dict}')
-                self.reinit_sfps(port_dict)
-                return {
-                    'sfp': port_dict,
-                    'sfp_error': error_dict
-                }
-            else:
-                now = time.monotonic()
-                if has_read_error:
-                    sleep_time = MALFUNCTION_SYSFS_READ_ERROR_DELAY_SECS - (now - iteration_begin)
-                    if sleep_time > MALFUNCTION_SYSFS_READ_ERROR_MIN_SLEEP_SECS:
-                        time.sleep(sleep_time)
-                if not wait_forever:
-                    elapse = now - begin
-                    if elapse * 1000 >= timeout:
-                        return {'sfp': {}}
-
-    def get_change_event_legacy(self, timeout):
-        """Get SFP change event when module host management is disabled.
-
-        Args:
-            timeout (int): polling timeout in ms
-
-        Returns:
-            dict:
-                - A nested dictionary where key is a device type,
-                  value is a dictionary with key:value pairs in the format of
-                  {'device_id':'device_event'},
-                  where device_id is the device ID for this device and
-                        device_event,
-                             status='1' represents device inserted,
-                             status='0' represents device removed.
-                  Ex. {'fan':{'0':'0', '2':'1'}, 'sfp':{'11':'0'}}
-                      indicates that fan 0 has been removed, fan 2
-                      has been inserted and sfp 11 has been removed.
-        """
-        if not self.poll_obj:
-            self.poll_obj = select.poll()
-            self.registered_fds = {}
-            # SDK always sent event for the first time polling. Such event should not be sent to xcvrd.
-            # Store SFP state before first time polling so that we can detect dummy event.
-            self.sfp_states_before_first_poll = {}
-            for s in self._all_ports():
-                fd = s.get_fd_for_polling_legacy()
-                if fd is None:
-                    self.poll_obj = None
-                    self.registered_fds = {}
-                    self.sfp_states_before_first_poll = {}
-                    logger.log_warning('SFPs are not initialized, too early to get change event')
-                    return {'sfp': {}}
-
-                self.poll_obj.register(fd, select.POLLERR | select.POLLPRI)
-                self.registered_fds[fd.fileno()] = (s, fd)
-                self.sfp_states_before_first_poll[s] = s.get_module_status()
-                self._legacy_last_module_status[s] = self.sfp_states_before_first_poll[s]
-
-            logger.log_debug(f'Registered SFP file descriptors for polling: {self.registered_fds}')
-            
-        from . import sfp
-        
-        wait_forever = (timeout == 0)
-        # poll timeout should be no more than 1000ms to ensure fast shutdown flow
-        timeout = 1000.0 if timeout >= 1000 else float(timeout)
-        port_dict = {}
-        error_dict = {}
-        begin = time.monotonic()
-
-        for s in self._deferred_insert_ports:
-            sfp_status = s.get_module_status()
-            self._legacy_last_module_status[s] = sfp_status
-            if sfp_status == sfp.SFP_STATUS_UNKNOWN:
-                continue
-            if sfp_status == sfp.SFP_STATUS_ERROR:
-                sfp_status, error_desc = s.get_error_info_from_sdk_error_type()
-                if error_desc:
-                    error_dict[s.index] = error_desc
-            port_dict[s.index] = sfp_status
-        self._deferred_insert_ports.clear()
-        if port_dict:
-            logger.log_notice(f'Sending SFP change event: {port_dict}, error event: {error_dict}')
-            self.reinit_sfps(port_dict)
-            return {
-                'sfp': port_dict,
-                'sfp_error': error_dict
-            }
-
-        while True:
-            iteration_begin = time.monotonic()
-            has_read_error = False
-            fds_events = self.poll_obj.poll(timeout)
-            for fileno, _ in fds_events:
-                if fileno not in self.registered_fds:
-                    logger.log_error(f'Unknown file no {fileno} from poll event, registered files are {self.registered_fds}')
-                    continue
-                
-                s, fd = self.registered_fds[fileno]
-                try:
-                    fd.seek(0)
-                except OSError as e:
-                    logger.log_warning(f'Failed to seek module sysfs fd for SFP {s.get_sdk_index()}: {e}')
-                    has_read_error = True
-                    continue
-                try:
-                    fd.read()
-                except (OSError, IOError) as e:
-                    logger.log_warning(f'Failed to read module sysfs fd for SFP {s.sdk_index}: {e}')
-                    has_read_error = True
-                    continue
-
-                sfp_status = s.get_module_status()
-                last_status = self._legacy_last_module_status.get(s)
-                self._legacy_last_module_status[s] = sfp_status
-
-                if s in self.sfp_states_before_first_poll:
-                    # Detecting dummy event
-                    sfp_state_before_poll = self.sfp_states_before_first_poll[s]
-                    self.sfp_states_before_first_poll.pop(s)
-                    if sfp_state_before_poll == sfp_status:
-                        # Ignore dummy event for the first poll, assume SDK only provide 1 dummy event
-                        logger.log_debug(f'Ignore dummy event {sfp_status} for SFP {s.sdk_index}')
-                        continue
-                elif sfp_status == sfp.SFP_STATUS_INSERTED and last_status == sfp.SFP_STATUS_INSERTED:
-                    # The SDK notifies the node only when it changes: the module
-                    # went out, or into an error, and came back before it was
-                    # read. Report it removed now and inserted on the next call.
-                    logger.log_notice(f'SFP {s.sdk_index} present changed but the status reads '
-                                      f'{sfp_status} again, handling it as removed and inserted')
-                    self._deferred_insert_ports.add(s)
-                    sfp_status = sfp.SFP_STATUS_REMOVED
-
-                logger.log_notice(f'Got SFP event: index={s.sdk_index}, value={sfp_status}')
-                if sfp_status == sfp.SFP_STATUS_UNKNOWN:
-                    # in the following sequence, STATUS_UNKNOWN can be returned.
-                    # so we shouldn't raise exception here.
-                    # 1. some sfp module is inserted
-                    # 2. sfp_event gets stuck and fails to fetch the change event instantaneously
-                    # 3. and then the sfp module is removed
-                    # 4. sfp_event starts to try fetching the change event
-                    logger.log_notice("unknown module state, maybe the port suffers two adjacent insertion/removal")
-                    continue
-
-                if sfp_status == sfp.SFP_STATUS_ERROR:
-                    sfp_status, error_desc = s.get_error_info_from_sdk_error_type()
-                    if error_desc:
-                        error_dict[s.index] = error_desc
-                port_dict[s.index] = sfp_status
-
-            if port_dict:
-                logger.log_notice(f'Sending SFP change event: {port_dict}, error event: {error_dict}')
-                self.reinit_sfps(port_dict)
-                return {
-                    'sfp': port_dict,
-                    'sfp_error': error_dict
-                }
-            else:
-                now = time.monotonic()
-                if has_read_error:
-                    sleep_time = MALFUNCTION_SYSFS_READ_ERROR_DELAY_SECS - (now - iteration_begin)
-                    if sleep_time > MALFUNCTION_SYSFS_READ_ERROR_MIN_SLEEP_SECS:
-                        time.sleep(sleep_time)
-                if not wait_forever:
-                    elapse = now - begin
-                    if elapse * 1000 >= timeout:
-                        return {'sfp': {}}
-
-    def _register_els_fds(self):
-        """Register the detection nodes of every vModule, or report that it is too early.
-
-        The laser source has no change node of its own that is readable in both
-        control modes, so this polls the ones the module detection flow does:
-        hw_present and power_good under software control, present under
-        firmware control. They are module attributes, so every bank of an OE
-        reads the same ones. They are therefore registered once per vModule, on
-        its bank 0 port, and their events reported for all of its banks;
-        registering per port would put each node in the poll object four times
-        and hand back four copies of every event.
-
-        Only the presence nodes are taken. The CPO fault interrupt node belongs
-        to get_change_event; a read clears it, so a second reader would both
-        race that one for the fault and report it as a plug event.
-        """
-        self.els_poll_obj = select.poll()
-        self.els_registered_fds = {}
-        # The SDK sends one event per node the first time it is polled. Holding
-        # the value from before that poll is what tells it apart from a real one.
-        self.els_states_before_first_poll = {}
-
-        for port in self._cpo_vmodule_ports():
-            fds = ModuleDetectionFlow.get_presence_fds_for_polling(port)
-            if any(fd is None for fd in fds.values()):
-                for fd in fds.values():
-                    if fd is not None:
-                        fd.close()
-                self._reset_els_poll()
-                logger.log_warning('CPO ports are not initialized, too early to get ELS change event')
-                return False
-
-            for fd_type, fd in fds.items():
-                self.els_poll_obj.register(fd, select.POLLERR | select.POLLPRI)
-                self.els_registered_fds[fd.fileno()] = (port, fd, fd_type)
-                try:
-                    self.els_states_before_first_poll[fd.fileno()] = self._read_poll_fd(fd)
-                except (OSError, IOError, ValueError):
-                    pass
-
-        logger.log_debug(f'Registered ELS file descriptors for polling: {self.els_registered_fds}')
-        return True
-
-    def _reset_els_poll(self):
-        for _, fd, _ in (self.els_registered_fds or {}).values():
-            fd.close()
-        self.els_poll_obj = None
-        self.els_registered_fds = None
-        self.els_states_before_first_poll = None
-
-    def _cpo_vmodule_ports(self):
-        """One CPO port per vModule: bank 0, the port the detection flow drives."""
-        return [port for port in self._cpo_list if port is not None and port.bank_id == 0]
-
-    @staticmethod
-    def _read_poll_fd(fd):
-        fd.seek(0)
-        return int(fd.read().strip())
-
-    @staticmethod
-    def _els_status_from_event(port, fd_type, fd_value):
-        """The port status a detection node value stands for.
-
-        These are the values CpoPort.fill_change_event reports for the states
-        the same value leads the detection flow to.
-
-        Returns:
-            (str, str): the status, and an error description or None
-        """
-        from sonic_platform_base.sfp_base import SfpBase
-        from .module_sysfs import SFP_SYSFS_POWER_GOOD, SFP_STATUS_ERROR, SFP_STATUS_INSERTED, SFP_STATUS_REMOVED
-
-        if fd_type == SFP_SYSFS_POWER_GOOD:
-            if fd_value == 0:
-                return str(SfpBase.SFP_ERROR_BIT_POWER_BUDGET_EXCEEDED | SfpBase.SFP_STATUS_BIT_INSERTED), None
-            return SFP_STATUS_INSERTED, None
-        if str(fd_value) == SFP_STATUS_ERROR:
-            return port.get_error_info_from_sdk_error_type()
-        if str(fd_value) == SFP_STATUS_REMOVED:
-            return SFP_STATUS_REMOVED, None
-        return SFP_STATUS_INSERTED, None
-
-    def get_elsfp_change_event(self, timeout=0):
-        """Change events for the laser sources of the CPO ports.
-
-        Deliberately scoped rather than folded into get_change_event: it keeps
-        its own poll object over its own fds. Sharing get_change_event's would
-        break twice over. CPython refuses to enter poll() on one object from two
-        threads at once - RuntimeError('concurrent poll() invocation') - and
-        callers here wait with an effectively infinite timeout, so they are
-        inside poll() almost all the time and would collide at once. And that
-        object holds every front panel fd, so each caller would also be handed
-        the other's events despite the two owning disjoint port sets.
-
-        Args:
-            timeout: Timeout in milliseconds. 0 blocks until a change is detected.
-
-        Returns:
-            (bool, dict): always True, and {'elsfp': {port_index: status}} naming
-                the ports whose vModule changed state, plus
-                {'elsfp_error': {port_index: description}} for the ones that
-                report an error. The keys are the laser source's own rather than
-                'sfp', so that a consumer watching both event sources can tell
-                which of them it is being told about.
-        """
-        self.sfp_wait_ready_and_initialize()
-
-        if not self.els_poll_obj and not self._register_els_fds():
-            return True, {'elsfp': {}}
-
-        wait_forever = (timeout == 0)
-        # Cap the wait so a shutdown is not held up for the full timeout.
-        timeout = 1000.0 if timeout >= 1000 else float(timeout)
-        begin = time.monotonic()
-
-        while True:
-            iteration_begin = time.monotonic()
-            has_read_error = False
-            port_dict = {}
-            error_dict = {}
-            for fileno, _ in self.els_poll_obj.poll(timeout):
-                if fileno not in self.els_registered_fds:
-                    logger.log_error(f'Unknown file no {fileno} from ELS poll event, '
-                                     f'registered files are {self.els_registered_fds}')
-                    continue
-
-                port, fd, fd_type = self.els_registered_fds[fileno]
-                try:
-                    fd_value = self._read_poll_fd(fd)
-                except (OSError, IOError, ValueError) as e:
-                    logger.log_warning(f'Failed to read {fd_type} for OE '
-                                       f'{port.oe_id} ELS {port.els_id}: {e}')
-                    has_read_error = True
-                    continue
-
-                if fileno in self.els_states_before_first_poll:
-                    if self.els_states_before_first_poll.pop(fileno) == fd_value:
-                        logger.log_debug(f'Ignore dummy ELS event {fd_type}:{fd_value} for OE '
-                                         f'{port.oe_id} ELS {port.els_id}')
-                        continue
-
-                # The banks of an OE are the NUMBER_OF_BANKS ports that follow
-                # its bank 0, as in CpoPort.fill_change_event.
-                bank_indices = [port.index + i for i in range(port.NUMBER_OF_BANKS)]
-                logger.log_notice(f'Got ELS event: OE={port.oe_id}, '
-                                  f'ELS={port.els_id}, type={fd_type}, value={fd_value}, '
-                                  f'ports={bank_indices}')
-                status, error_desc = self._els_status_from_event(port, fd_type, fd_value)
-                for index in bank_indices:
-                    port_dict[index] = status
-                    if error_desc:
-                        error_dict[index] = error_desc
-
-            if port_dict:
-                logger.log_notice(f'Sending ELS change event: {port_dict}')
-                events = {'elsfp': port_dict}
-                if error_dict:
-                    events['elsfp_error'] = error_dict
-                return True, events
-
-            now = time.monotonic()
-            if has_read_error:
-                sleep_time = MALFUNCTION_SYSFS_READ_ERROR_DELAY_SECS - (now - iteration_begin)
-                if sleep_time > MALFUNCTION_SYSFS_READ_ERROR_MIN_SLEEP_SECS:
-                    time.sleep(sleep_time)
-            if not wait_forever and (now - begin) * 1000 >= timeout:
-                return True, {'elsfp': {}}
+        return not port.is_cpo() or port.bank_id == 0
 
     def reinit_sfps(self, port_dict):
-        """
-        Re-initialize SFP if there is any newly inserted SFPs
-        :param port_dict: SFP event data
-        :return:
-        """
+        """Clear cached transceiver information for ports reported removed."""
         from . import sfp
         for index, status in port_dict.items():
             if status == sfp.SFP_STATUS_REMOVED:

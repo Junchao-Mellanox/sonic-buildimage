@@ -53,7 +53,53 @@ class TestWaitSfpReadyTask:
         task._ready_set.add(7)
         task.cancel_wait(7)
         assert 7 not in task._ready_set
+
+    def test_scoped_wait_skips_unrelated_resets_and_leaves_their_completions(self, monkeypatch):
+        task = wait_sfp_ready_task.WaitSfpReadyTask()
+        task.schedule_wait(3)
+        task._ready_set.update({1, 2})
+
+        def fail_if_waiting(timeout):
+            raise AssertionError('No matching reset needs a wait')
+
+        monkeypatch.setattr(task._ready_changed, 'wait', fail_if_waiting)
+        assert not task.wait_for_ready({4}, timeout=0.5)
+        assert task.wait_for_ready({1}, timeout=0.5)
+        assert task.get_ready_set({1}) == {1}
+        assert task.get_ready_set() == {2}
         
+    @mock.patch.object(wait_sfp_ready_task, 'time')
+    def test_staggered_resets_wake_at_each_deadline(self, clock):
+        task = wait_sfp_ready_task.WaitSfpReadyTask()
+        clock.monotonic.return_value = 10
+        task.schedule_wait(0)
+        clock.monotonic.return_value = 10.125
+        task.schedule_wait(1)
+
+        # The second reset is almost done when the first expires. A one-second
+        # sleep here would miss the 3.5-second initialization deadline.
+        clock.monotonic.return_value = 13
+
+        def advance(timeout=None):
+            if timeout is None:
+                task._stopping = True
+                return
+            assert task._ready_set == {0}
+            assert timeout == 0.125
+            clock.monotonic.return_value += timeout
+
+        with mock.patch.object(task._ready_changed, 'wait', side_effect=advance) as wait:
+            task.run()
+        assert wait.call_args_list == [mock.call(0.125), mock.call()]
+        assert task.get_ready_set() == {0, 1}
+
+    def test_rescheduling_discards_previous_completion(self):
+        task = wait_sfp_ready_task.WaitSfpReadyTask()
+        task._ready_set.add(7)
+        task.schedule_wait(7)
+        assert not task.has_ready()
+        assert not task.empty()
+
     def test_run(self):
         task = wait_sfp_ready_task.WaitSfpReadyTask()
         task.WAIT_TIME = 1 # Fast the test

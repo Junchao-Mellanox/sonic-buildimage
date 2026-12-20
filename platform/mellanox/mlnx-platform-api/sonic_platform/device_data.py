@@ -23,6 +23,7 @@ import re
 from pathlib import Path
 from enum import Enum
 
+from . import module_event_backend
 from . import utils
 from sonic_py_common.general import check_output_pipe
 
@@ -446,20 +447,31 @@ class DeviceDataManager:
     @classmethod
     def wait_sysfs_ready(cls, modules_count, timeout=300, interval=1):
         """
-        Wait for sysfs nodes of modules to be ready before proceeding.
+        Wait for required sysfs nodes. Accept a module count or SDK indices.
         Returns:
             bool: True if wait success else timeout
         """
+        return utils.wait_until_conditions(cls._sysfs_ready_conditions(modules_count), timeout, interval)
 
+    @classmethod
+    def is_sysfs_ready(cls, modules_count):
+        """Check required sysfs nodes for a module count or SDK indices."""
+        return all(condition() for condition in cls._sysfs_ready_conditions(modules_count))
+
+    @classmethod
+    def _sysfs_ready_conditions(cls, modules_count):
         sysfs_nodes = ['present', 'status', 'statuserror']
         if cls.is_module_host_management_mode():
             sysfs_nodes.extend(['control', 'power_on'])
 
         conditions = []
-        for sfp_index in range(modules_count):
+        # The legacy startup caller supplies a count. The software initializer
+        # supplies the SDK indices of the ASIC it is checking.
+        module_indices = range(modules_count) if isinstance(modules_count, int) else modules_count
+        for sfp_index in module_indices:
             for sysfs_node in sysfs_nodes:
-                conditions.append(lambda idx=sfp_index, node=sysfs_node: cls.check_sysfs_access(f'/sys/module/sx_core/asic0/module{idx}/{node}'))
-        return utils.wait_until_conditions(conditions, timeout, interval)
+                conditions.append(lambda idx=sfp_index, node=sysfs_node: cls.check_sysfs_access(module_event_backend.path(f'/sys/module/sx_core/asic0/module{idx}/{node}')))
+        return conditions
 
     @classmethod
     @utils.read_only_cache()

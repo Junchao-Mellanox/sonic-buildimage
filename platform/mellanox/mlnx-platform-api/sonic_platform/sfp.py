@@ -208,6 +208,12 @@ class NvidiaSFPCommon(ModuleSysfsMixin, NvidiaSysfsEepromUnbanked, SfpOptoeBase)
     def get_asic_id(self):
         return self.asic_id
 
+    def is_cpo(self):
+        return False
+
+    def get_port_indices(self):
+        return [self.index]
+
 
 class SFP(ModuleXcvrMixin, NvidiaSFPCommon):
     """Platform-specific SFP class"""
@@ -276,19 +282,16 @@ class SFP(ModuleXcvrMixin, NvidiaSFPCommon):
         """
         ModuleDetectionFlow.action_table[action_name](self)
 
-    def fill_change_event(self, port_dict):
-        """Fill change event data based on current state.
-
-        Args:
-            port_dict (dict): {<sfp_index>:<sfp_state>}
-        """
+    def get_change_event_status(self):
+        """Return the event status for the current module detection state."""
         if self.state == STATE_NOT_PRESENT or self.state == STATE_FCP_NOT_PRESENT:
-            port_dict[self.index] = SFP_STATUS_REMOVED
-        elif self.state == STATE_SW_CONTROL or self.state == STATE_FW_CONTROL or self.state == STATE_FCP_PRESENT:
-            port_dict[self.index] = SFP_STATUS_INSERTED
-        elif self.state == STATE_POWER_BAD or self.state == STATE_POWER_LIMIT_ERROR:
+            return SFP_STATUS_REMOVED
+        if self.state == STATE_SW_CONTROL or self.state == STATE_FW_CONTROL or self.state == STATE_FCP_PRESENT:
+            return SFP_STATUS_INSERTED
+        if self.state == STATE_POWER_BAD or self.state == STATE_POWER_LIMIT_ERROR:
             sfp_state = SFP.SFP_ERROR_BIT_POWER_BUDGET_EXCEEDED | SFP.SFP_STATUS_BIT_INSERTED
-            port_dict[self.index] = str(sfp_state)
+            return str(sfp_state)
+        return None
 
     def _uses_a2h_alias(self, eeprom_root):
         """SFF8472 parts alias bytes 256-511 onto the A2h file instead of page 01h."""
@@ -393,6 +396,10 @@ class RJ45Port(NvidiaSFPCommon):
         super(RJ45Port, self).__init__(sfp_index, asic_id=asic_id)
         self.sfp_type = RJ45_TYPE
 
+    def is_eeprom_readable(self):
+        """RJ45 ports have no module EEPROM to wait for."""
+        return True
+
     def get_presence(self):
         """
         Retrieves the presence of the device
@@ -402,7 +409,7 @@ class RJ45Port(NvidiaSFPCommon):
             bool: True if device is present, False if not
         """
         present = utils.read_int_from_file(self._module_attr_path(SFP_SYSFS_PRESENT))
-        return present == 1
+        return self._record_startup_presence(present == 1)
 
     def get_transceiver_info(self):
         """

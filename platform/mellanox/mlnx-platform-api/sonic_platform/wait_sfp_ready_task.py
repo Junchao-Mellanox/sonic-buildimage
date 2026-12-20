@@ -16,13 +16,11 @@
 # limitations under the License.
 #
 
-import copy
 import threading
 import time
 from sonic_py_common.logger import Logger
 
 logger = Logger()
-EMPTY_SET = set()
 
 
 class WaitSfpReadyTask(threading.Thread):
@@ -35,7 +33,7 @@ class WaitSfpReadyTask(threading.Thread):
     def __init__(self):
         # Set daemon to True so that the thread will be destroyed when daemon exits.
         super().__init__(daemon=True)
-        self.running = False
+        self._stopping = False
         
         # protect this thread from starting more than 1 time
         self.start_lock = threading.Lock()
@@ -43,9 +41,7 @@ class WaitSfpReadyTask(threading.Thread):
 
         # Lock to protect the wait list 
         self.lock = threading.Lock()
-        
-        # Event to wake up thread function
-        self.event = threading.Event()
+        self._ready_changed = threading.Condition(self.lock)
         
         # A list of SFP to be waited. Key is SFP index, value is the expire time.
         self._wait_dict = {}
@@ -60,29 +56,19 @@ class WaitSfpReadyTask(threading.Thread):
                 self.started_once = True
 
     def stop(self):
-        """Stop the task, only used in unit test
-        """
-        self.running = False
-        self.event.set()
-        
+        """Wake the worker even if there are no pending resets."""
+        with self._ready_changed:
+            self._stopping = True
+            self._ready_changed.notify_all()
+
     def schedule_wait(self, sfp_index):
-        """Add a SFP to the wait list
-
-        Args:
-            sfp_index (int): the index of the SFP object
-        """
+        """Start a new reset interval for this module."""
         logger.log_debug(f'SFP {sfp_index} is scheduled for waiting reset done')
-        with self.lock:
-            is_empty = len(self._wait_dict) == 0
-  
-            # The item will be expired in 3 seconds
+        with self._ready_changed:
+            self._ready_set.discard(sfp_index)
             self._wait_dict[sfp_index] = time.monotonic() + self.WAIT_TIME
+            self._ready_changed.notify_all()
 
-        if is_empty:
-            logger.log_debug('An item arrives, wake up WaitSfpReadyTask')
-            # wake up the thread
-            self.event.set()
-    
     def cancel_wait(self, sfp_index):
         """Cancel a SFP from the wait list
 
@@ -90,22 +76,34 @@ class WaitSfpReadyTask(threading.Thread):
             sfp_index (int): the index of the SFP object
         """
         logger.log_debug(f'SFP {sfp_index} is canceled for waiting reset done')
-        with self.lock:
+        with self._ready_changed:
             self._wait_dict.pop(sfp_index, None)
             self._ready_set.discard(sfp_index)
+            self._ready_changed.notify_all()
                 
-    def get_ready_set(self):
-        """Get ready set and clear it
-
-        Returns:
-            set: a deep copy of self._ready_set
-        """
+    def get_ready_set(self, sfp_indexes=None):
+        """Take matching completions, leaving other modules for their callers."""
         with self.lock:
-            if not self._ready_set:
-                return EMPTY_SET
-            ready_set = copy.deepcopy(self._ready_set)
-            self._ready_set.clear()
+            if sfp_indexes is None:
+                ready_set, self._ready_set = self._ready_set, set()
+            else:
+                ready_set = self._ready_set.intersection(sfp_indexes)
+                self._ready_set.difference_update(ready_set)
         return ready_set
+
+    def has_ready(self):
+        """Check for completed resets without consuming them."""
+        with self.lock:
+            return bool(self._ready_set)
+
+    def wait_for_ready(self, sfp_indexes, timeout):
+        """Wait for a readiness update. Return False when no matching work remains."""
+        with self._ready_changed:
+            if self._ready_set.isdisjoint(sfp_indexes):
+                if self._wait_dict.keys().isdisjoint(sfp_indexes):
+                    return False
+                self._ready_changed.wait(timeout)
+            return True
             
     def empty(self):
         """Indicate if wait_dict is empty
@@ -117,32 +115,21 @@ class WaitSfpReadyTask(threading.Thread):
             return len(self._wait_dict) == 0
 
     def run(self):
-        """Thread function
-        """
-        self.running = True
-        pending_remove_set = set()
-        is_empty = True
-        while self.running:
-            if is_empty:
-                logger.log_debug(f'WaitSfpReadyTask is waiting for task...')
-                # If wait_dict is empty, hold the thread until an item coming
-                self.event.wait()
-                self.event.clear()
+        """Publish completed resets at their deadlines, including staggered resets."""
+        with self._ready_changed:
+            while not self._stopping:
+                if not self._wait_dict:
+                    self._ready_changed.wait()
+                    continue
 
-            now = time.monotonic()
-            with self.lock:
-                logger.log_debug(f'Processing wait SFP dict: {self._wait_dict}, now={now}')
-                for sfp_index, expire_time in self._wait_dict.items():
-                    # If now time is greater than the expire time, remove
-                    # the item from wait_dict
-                    if now >= expire_time:
-                        pending_remove_set.add(sfp_index)
+                now = time.monotonic()
+                remaining = min(self._wait_dict.values()) - now
+                if remaining > 0:
+                    self._ready_changed.wait(remaining)
+                    continue
 
-                for sfp_index in pending_remove_set:
-                    self._wait_dict.pop(sfp_index)
-                    self._ready_set.add(sfp_index)
-                    
-                is_empty = (len(self._wait_dict) == 0)
-                    
-            pending_remove_set.clear()
-            time.sleep(1)
+                expired = [index for index, deadline in self._wait_dict.items() if deadline <= now]
+                for index in expired:
+                    del self._wait_dict[index]
+                self._ready_set.update(expired)
+                self._ready_changed.notify_all()

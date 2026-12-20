@@ -26,6 +26,7 @@ to the xcvr layer.
 """
 
 import os
+import threading
 from abc import ABC, abstractmethod
 
 from sonic_py_common.logger import Logger
@@ -108,6 +109,11 @@ SDK_SFP_BLOCKING_ERRORS = [
 ]
 
 
+_STARTUP_PRESENCE_UNOBSERVED = object()
+STARTUP_PRESENCE_CHANGED = object()
+_STARTUP_PRESENCE_LOCK = threading.Lock()
+
+
 class ModuleSysfsMixin(ABC):
     """sx_core module control, shared by every port class.
 
@@ -126,6 +132,8 @@ class ModuleSysfsMixin(ABC):
     # Sysfs file names to poll in addition to the plug-event ones. Most ports
     # want none; CpoPort overrides this to also poll 'interrupt'.
     extra_poll_types = ()
+
+    _startup_presence = _STARTUP_PRESENCE_UNOBSERVED
 
     SFP_MLNX_ERROR_DESCRIPTION_LONGRANGE_NON_MLNX_CABLE = 'Long range for non-Mellanox cable or module'
     SFP_MLNX_ERROR_DESCRIPTION_ENFORCE_PART_NUMBER_LIST = 'Enforce part number list'
@@ -194,6 +202,27 @@ class ModuleSysfsMixin(ABC):
 
     def _module_attr_path(self, name):
         return self.module_access.module_attr_path(name)
+
+    def _record_startup_presence(self, present):
+        # xcvrd reads presence separately for inventory and software status.
+        # Keep any disagreement until registration so it can correct either table.
+        observed = self._startup_presence
+        if observed is None or observed is present or observed is STARTUP_PRESENCE_CHANGED:
+            return present
+        with _STARTUP_PRESENCE_LOCK:
+            observed = self._startup_presence
+            if observed is _STARTUP_PRESENCE_UNOBSERVED:
+                self._startup_presence = present
+            elif observed is not None and observed is not present:
+                self._startup_presence = STARTUP_PRESENCE_CHANGED
+        return present
+
+    def take_startup_presence(self):
+        """Consume the startup presence or disagreement and stop recording it."""
+        with _STARTUP_PRESENCE_LOCK:
+            observed = self._startup_presence
+            self._startup_presence = None
+        return None if observed is _STARTUP_PRESENCE_UNOBSERVED else observed
 
     def _get_module_info(self):
         """

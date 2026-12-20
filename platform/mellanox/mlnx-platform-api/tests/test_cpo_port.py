@@ -50,7 +50,10 @@ from sonic_platform_base.sonic_xcvr.cpo.cpo_base import CpoBase, OeId
 from sonic_platform_base.sonic_xcvr.sfp_optoe_base import SfpOptoeBase
 
 from sonic_platform.cpo_device import NvidiaSysfsElsfp, NvidiaSysfsOe
-from sonic_platform.module_detection_flow import ModuleDetectionFlow
+from sonic_platform.module_detection_flow import (
+    ModuleDetectionFlow, SFP_STATUS_INSERTED, SFP_STATUS_REMOVED, STATE_NOT_PRESENT, STATE_SW_CONTROL,
+)
+from sonic_platform.module_event import CPO_KEY, ModuleEvent, ModuleEventRouter, ModuleEventObserver
 from sonic_platform.module_xcvr import ModuleXcvrMixin
 from sonic_platform.module_sysfs import ModuleSysfsMixin
 from sonic_platform.cpo import CPO_TYPE, CpoPort
@@ -516,14 +519,19 @@ class TestDetectionFlow:
         assert cpo.get_state() is not None
         assert cpo.processing_insert_event is False
 
-    def test_one_engine_reports_for_all_the_ports_it_carries(self, cpo):
-        from sonic_platform import module_detection_flow as mdf
-
-        cpo.state = mdf.STATE_SW_CONTROL
-        port_dict = {}
-        cpo.fill_change_event(port_dict)
-        assert port_dict == {i: mdf.SFP_STATUS_INSERTED
-                             for i in range(cpo.index, cpo.index + CpoPort.NUMBER_OF_BANKS)}
+    @pytest.mark.parametrize('index, bank, first_port', [(0, 0, 1), (8, 2, 7)])
+    @pytest.mark.parametrize('state, expected', [
+        (STATE_SW_CONTROL, SFP_STATUS_INSERTED),
+        (STATE_NOT_PRESENT, SFP_STATUS_REMOVED),
+    ])
+    def test_one_engine_reports_for_all_the_ports_it_carries(self, index, bank, first_port, state, expected):
+        port = CpoPort(index, bank, 3, 1)
+        port.state = state
+        event = ModuleEvent(port, port.get_change_event_status(), None)
+        statuses = dict.fromkeys(range(first_port, first_port + 4), expected)
+        observer = ModuleEventObserver(CPO_KEY)
+        observer.publish(ModuleEventRouter().route([event])[CPO_KEY])
+        assert observer.read_events() == {CPO_KEY: statuses, f'{CPO_KEY}_error': {}}
 
     def test_only_bank_0_asks_the_flow_to_poll_the_fault_interrupt(self, cpo):
         # The one thing a CPO port polls that a pluggable one does not.

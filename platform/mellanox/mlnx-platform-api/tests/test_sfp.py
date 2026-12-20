@@ -30,11 +30,14 @@ modules_path = os.path.dirname(test_path)
 sys.path.insert(0, modules_path)
 
 from sonic_platform.cpo import CpoPort, CPO_TYPE
-from sonic_platform.sfp import SFP, RJ45Port, SX_PORT_MODULE_STATUS_INITIALIZING, SX_PORT_MODULE_STATUS_PLUGGED, SX_PORT_MODULE_STATUS_UNPLUGGED, SX_PORT_MODULE_STATUS_PLUGGED_WITH_ERROR, SX_PORT_MODULE_STATUS_PLUGGED_DISABLED, STATE_SW_CONTROL, STATE_NOT_PRESENT, SFP_STATUS_INSERTED, SFP_STATUS_REMOVED
+from sonic_platform.sfp import (
+    SFP, RJ45Port, SX_PORT_MODULE_STATUS_INITIALIZING, SX_PORT_MODULE_STATUS_PLUGGED,
+    SX_PORT_MODULE_STATUS_UNPLUGGED, SX_PORT_MODULE_STATUS_PLUGGED_WITH_ERROR,
+    SX_PORT_MODULE_STATUS_PLUGGED_DISABLED, STATE_RESETTING, STATE_SW_CONTROL,
+)
 from sonic_platform.chassis import Chassis
-from sonic_platform.module_detection_flow import ModuleDetectionFlow
+from sonic_platform.module_detection_flow import ModuleDetectionFlow, EVENT_RESET_DONE, EVENT_START
 from sonic_platform.module_xcvr import SFP_SW_CONTROL
-from sonic_platform.sfp import STATE_RESETTING
 
 
 class TestSfp:
@@ -455,28 +458,6 @@ class TestSfp:
         assert sfp.elsfp.bank == CpoPort.ELSFP_BANK
         assert sfp.bank_id == 2
 
-    def test_cpo_fill_change_event(self):
-        sfp = CpoPort(0, 0, 0, 0)
-        sfp.state = STATE_SW_CONTROL
-        port_dict = {}
-        sfp.fill_change_event(port_dict)
-        assert port_dict == {
-            1: SFP_STATUS_INSERTED,
-            2: SFP_STATUS_INSERTED,
-            3: SFP_STATUS_INSERTED,
-            4: SFP_STATUS_INSERTED,
-        }
-
-        sfp.state = STATE_NOT_PRESENT
-        port_dict = {}
-        sfp.fill_change_event(port_dict)
-        assert port_dict == {
-            1: SFP_STATUS_REMOVED,
-            2: SFP_STATUS_REMOVED,
-            3: SFP_STATUS_REMOVED,
-            4: SFP_STATUS_REMOVED,
-        }
-
     def test_cpo_sfp_type(self):
         sfp = CpoPort(0, 0, 0, 0)
         assert sfp.sfp_type == CPO_TYPE
@@ -660,9 +641,7 @@ class TestSfp:
     def test_initialize_sfp_modules(self):
         # Create a mock wait_ready_task to avoid starting a real thread
         mock_wait_task = mock.MagicMock()
-        mock_wait_task.empty.return_value = False
-        mock_wait_task.is_alive.return_value = True
-        mock_wait_task.get_ready_set.return_value = set()
+        mock_wait_task.wait_for_ready.return_value = False
 
         with mock.patch.object(ModuleDetectionFlow, 'get_wait_ready_task', return_value=mock_wait_task):
             c = Chassis()
@@ -689,7 +668,7 @@ class TestSfp:
         # and the ASIC reset powered it off. A new initialization must power it on
         # and reset it again.
         mock_wait_task = mock.MagicMock()
-        mock_wait_task.empty.return_value = True
+        mock_wait_task.wait_for_ready.return_value = False
 
         with mock.patch.object(ModuleDetectionFlow, 'get_wait_ready_task', return_value=mock_wait_task):
             c = Chassis()
@@ -705,6 +684,39 @@ class TestSfp:
             s.set_power.assert_called_once_with(True)
             s.set_hw_reset.assert_called_once_with(1)
             assert s.state == STATE_RESETTING
+
+    @mock.patch('sonic_platform.module_detection_flow.MODULE_RESET_MAX_WAIT_SECONDS', 0)
+    @mock.patch('sonic_platform.module_detection_flow.ModuleDetectionFlow.wait_sfp_eeprom_ready', mock.MagicMock())
+    @mock.patch('sonic_platform.module_detection_flow.ModuleDetectionFlow.restart_detection_flow', mock.MagicMock())
+    @mock.patch('sonic_platform.module_detection_flow.ModuleDetectionFlow.on_event')
+    def test_initialize_sfp_modules_of_one_asic(self, mock_on_event):
+        # The list holds the modules of the recovering ASIC only. A reset
+        # completion is matched by the SDK index, and the completion of a
+        # module that is not in the list is left to the poll loop.
+        mock_wait_task = mock.MagicMock()
+        mock_wait_task.wait_for_ready.side_effect = [True, False]
+        mock_wait_task.get_ready_set.return_value = {8}
+        s = mock.MagicMock(sdk_index=8)
+
+        with mock.patch.object(ModuleDetectionFlow, 'get_wait_ready_task', return_value=mock_wait_task):
+            ModuleDetectionFlow.initialize_sfp_modules([s])
+        assert mock_on_event.call_args_list == [mock.call(s, EVENT_START), mock.call(s, EVENT_RESET_DONE)]
+        mock_wait_task.get_ready_set.assert_called_once_with({8: s})
+
+    @mock.patch('sonic_platform.module_detection_flow.ModuleDetectionFlow.wait_sfp_eeprom_ready')
+    @mock.patch('sonic_platform.module_detection_flow.ModuleDetectionFlow.restart_detection_flow', mock.MagicMock())
+    @mock.patch('sonic_platform.module_detection_flow.ModuleDetectionFlow.on_event')
+    def test_initialize_sfp_modules_without_wait(self, mock_on_event, mock_eeprom_ready):
+        # The poll loop handles the reset completions, so nothing waits here
+        mock_wait_task = mock.MagicMock()
+        s = mock.MagicMock(sdk_index=0)
+
+        with mock.patch.object(ModuleDetectionFlow, 'get_wait_ready_task', return_value=mock_wait_task):
+            ModuleDetectionFlow.initialize_sfp_modules([s], wait=False)
+        mock_on_event.assert_called_once_with(s, EVENT_START)
+        mock_wait_task.wait_for_ready.assert_not_called()
+        mock_wait_task.get_ready_set.assert_not_called()
+        mock_eeprom_ready.assert_not_called()
 
     @mock.patch('sonic_platform.sfp.SFP.is_sw_control', mock.MagicMock(return_value=False))
     @mock.patch('sonic_platform.utils.read_int_from_file')

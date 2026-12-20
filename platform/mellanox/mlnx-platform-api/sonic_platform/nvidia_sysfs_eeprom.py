@@ -38,14 +38,20 @@ import errno
 import os
 import time
 from abc import ABC, abstractmethod
+from contextvars import ContextVar
 
 from sonic_py_common.logger import Logger
 from sonic_platform_base.sonic_xcvr.eeprom_rw import EepromReadWriteMixin
 from sonic_platform_base.sonic_xcvr.mem_maps.public.cmis import CMIS_ARCH_PAGES
 
+from . import module_event_backend
+
 logger = Logger()
 
-SX_CORE_ASIC_ROOT = '/sys/module/sx_core/asic0'
+# The external Modsim launcher checks this version before enabling EEPROM routing.
+MODSIM_EEPROM_SYSFS = 2
+
+SX_CORE_ASIC_ROOT = module_event_backend.HW_MODULES
 
 SFP_PAGE0_PATH = '0/i2c-0x50/data'
 SFP_A2H_PAGE0_PATH = '0/i2c-0x51/data'
@@ -68,6 +74,14 @@ MAX_ATTEMPTS = 5
 RETRY_SLEEP_SEC = 0.1
 EEPROM_RETRY_ERR_THRESHOLD = 2
 
+# Only the poller's powered-module action supplies a retry budget. A
+# concurrent xcvrd caller using the same transceiver keeps synchronous retries.
+deferred_read_attempts = ContextVar('deferred_read_attempts', default=None)
+
+
+class EepromReadPending(Exception):
+    """Resume detection after the retry interval instead of sleeping here."""
+
 
 def module_root(sdk_index):
     """Root of one module's sysfs tree.
@@ -87,21 +101,25 @@ def module_attr_path(sdk_index, name):
     """Path of a single module-level sysfs attribute, for example 'present'.
     'SX_CORE_ASIC_ROOT'/module<N>/<name>
     """
-    return os.path.join(module_root(sdk_index), name)
+    return module_event_backend.path(os.path.join(module_root(sdk_index), name))
 
 
 def module_pages_root(sdk_index):
     """Root of the per-page EEPROM tree of a module that has no banks.
     'SX_CORE_ASIC_ROOT'/module<N>/eeprom/pages
     """
-    return os.path.join(module_root(sdk_index), 'eeprom', 'pages')
+    return module_event_backend.eeprom_path(
+        os.path.join(module_root(sdk_index), 'eeprom', 'pages')
+    )
 
 
 def bank_pages_root(sdk_index, bank):
     """Root of the per-page EEPROM tree of one bank of a banked module.
     'SX_CORE_ASIC_ROOT'/module<N>/bank<B>/eeprom/pages
     """
-    return os.path.join(bank_root(sdk_index, bank), 'eeprom', 'pages')
+    return module_event_backend.eeprom_path(
+        os.path.join(bank_root(sdk_index, bank), 'eeprom', 'pages')
+    )
 
 
 class NvidiaSysfsEeprom(EepromReadWriteMixin, ABC):
@@ -202,9 +220,14 @@ class NvidiaSysfsEeprom(EepromReadWriteMixin, ABC):
             None: If the retries are exhausted or the read fails for another reason.
         """
         sdk_index = self.get_sdk_index()
-        for attempt in range(MAX_ATTEMPTS):
+        attempts = deferred_read_attempts.get()
+        key = (offset, num_bytes)
+        first = attempts.get(key, 0) if attempts is not None else 0
+        for attempt in range(first, MAX_ATTEMPTS):
             result, err = self._read_eeprom(offset, num_bytes, log_on_error)
             if result is not None:
+                if attempts is not None:
+                    attempts.pop(key, None)
                 if attempt > 0:
                     logger.log_notice(
                         f"EEPROM read success after attempt {attempt + 1}/{MAX_ATTEMPTS} "
@@ -218,6 +241,9 @@ class NvidiaSysfsEeprom(EepromReadWriteMixin, ABC):
                     f"EEPROM read attempt {attempt + 1}/{MAX_ATTEMPTS} failed (errno={err}) "
                     f"(sfp={sdk_index}, offset={offset}, size={num_bytes}). "
                     f"Retrying in {RETRY_SLEEP_SEC:.1f}s...")
+                if attempts is not None:
+                    attempts[key] = attempt + 1
+                    raise EepromReadPending
                 time.sleep(RETRY_SLEEP_SEC)
                 continue
 
@@ -254,7 +280,14 @@ class NvidiaSysfsEeprom(EepromReadWriteMixin, ABC):
         sdk_index = self.get_sdk_index()
         result = bytearray(0)
         while num_bytes > 0:
-            _, page, page_offset = self._get_page_and_page_offset(offset)
+            try:
+                _, page, page_offset = self._get_page_and_page_offset(offset)
+            except (OSError, ValueError) as error:
+                # A published Modsim route can outlive its session. Never
+                # fall back to hardware when that route cannot be resolved.
+                if log_on_error:
+                    logger.log_warning(f'Cannot resolve EEPROM page for sfp={sdk_index}: {error}')
+                return None, getattr(error, 'errno', None)
             if not page:
                 return None, None
 
@@ -307,6 +340,15 @@ class NvidiaSysfsEeprom(EepromReadWriteMixin, ABC):
             logger.log_error('Error mismatch between buffer length and number of bytes to be written')
             return False
 
+        sdk_index = self.get_sdk_index()
+        try:
+            with module_event_backend.pin_eeprom_write(sdk_index):
+                return self._write_with_retries(offset, num_bytes, write_buffer)
+        except (OSError, ValueError) as error:
+            logger.log_error(f'Cannot write EEPROM for sfp={sdk_index}: {error}')
+            return False
+
+    def _write_with_retries(self, offset, num_bytes, write_buffer):
         sdk_index = self.get_sdk_index()
         for attempt in range(MAX_ATTEMPTS):
             ret, err = self._write_eeprom(offset, num_bytes, write_buffer)

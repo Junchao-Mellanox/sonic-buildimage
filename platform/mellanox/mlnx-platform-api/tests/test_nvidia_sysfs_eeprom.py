@@ -25,6 +25,9 @@ driver actually exposes instead of restating the implementation.
 import errno
 import os
 import sys
+
+import pytest
+
 if sys.version_info.major == 3:
     from unittest import mock
 else:
@@ -36,6 +39,7 @@ sys.path.insert(0, modules_path)
 
 from sonic_platform_base.sonic_xcvr.cpo.cpo_base import CpoHardwareInfo, OeId
 
+from sonic_platform import nvidia_sysfs_eeprom as driver
 from sonic_platform.cpo_device import NvidiaSysfsElsfp, NvidiaSysfsOe
 from sonic_platform.nvidia_sysfs_eeprom import (
     CMIS_ARCH_PAGES,
@@ -293,6 +297,28 @@ class TestReadWrite:
             assert _UnbankedDevice().write_eeprom(0, 320, buffer)
             handle.write.assert_has_calls(
                 [mock.call(buffer), mock.call(buffer[128:]), mock.call(buffer[256:])])
+
+    def test_deferred_read_success_resets_only_its_offset(self):
+        device = _UnbankedDevice()
+        busy = (None, errno.EBUSY)
+        device._read_eeprom = mock.Mock(side_effect=(
+            [busy] * (MAX_ATTEMPTS - 1) + [(b'X', None), busy, busy, (b'Y', None)]))
+        attempts = {}
+        token = driver.deferred_read_attempts.set(attempts)
+        try:
+            for _ in range(MAX_ATTEMPTS - 1):
+                with pytest.raises(driver.EepromReadPending):
+                    device.read_eeprom(0, 1)
+            assert device.read_eeprom(0, 1) == b'X'
+            with pytest.raises(driver.EepromReadPending):
+                device.read_eeprom(201, 1)
+            # Restarting the powered action reads offset zero again.
+            with pytest.raises(driver.EepromReadPending):
+                device.read_eeprom(0, 1)
+            assert device.read_eeprom(0, 1) == b'Y'
+            assert attempts == {(201, 1): 1}
+        finally:
+            driver.deferred_read_attempts.reset(token)
 
     @mock.patch('sonic_platform.nvidia_sysfs_eeprom.time.sleep')
     def test_read_retries_only_on_i2c_errors(self, mock_sleep):

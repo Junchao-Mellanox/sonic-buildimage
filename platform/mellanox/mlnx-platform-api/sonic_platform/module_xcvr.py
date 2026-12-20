@@ -46,7 +46,6 @@ than inherited, so the CPO branch answers that surface without taking on
 pluggable port would resolve identical bodies from `SfpOptoeBase`.
 """
 
-import os
 import sys
 
 from sonic_py_common.logger import Logger
@@ -56,10 +55,11 @@ from sonic_platform_base.sonic_xcvr.fields import consts
 from sonic_platform_base.sonic_xcvr.api.public import cmis as cmis_api
 from sonic_platform_base.sonic_xcvr.api.public import sff8636, sff8436
 
+from . import module_event_backend
 from . import utils
 from .db_table_helper import get_db_table_helper
 from .device_data import DeviceDataManager
-from .module_host_mgmt_initializer import get_asic_ready_file_path
+from .module_host_mgmt_initializer import is_module_initialized
 from .module_sysfs import (
     POWER_MODE_LOW,
     POWER_MODE_POLICY_HIGH,
@@ -167,10 +167,10 @@ class ModuleXcvrMixin:
         try:
             asic_id = self.asic_id
             asic_id_for_file = "asic" + str(int(asic_id.replace("asic", "")) + 1)
-            if utils.read_int_from_file(f'/var/run/hw-management/config/{asic_id_for_file}_ready', log_func=None) == 1:
+            if utils.read_int_from_file(module_event_backend.path(f'/var/run/hw-management/config/{asic_id_for_file}_ready'), log_func=None) == 1:
                 if DeviceDataManager.is_module_host_management_mode():
-                    if not os.path.exists(get_asic_ready_file_path(asic_id)):
-                        return False
+                    if not is_module_initialized(asic_id, self.get_sdk_index()):
+                        return self._record_startup_presence(False)
 
                 if self.is_sw_control():
                     presence_sysfs = self._module_attr_path(SFP_SYSFS_HW_PRESENT)
@@ -179,11 +179,10 @@ class ModuleXcvrMixin:
                 else:
                     presence_sysfs = self._module_attr_path(SFP_SYSFS_PRESENT)
                     if utils.read_int_from_file(presence_sysfs, log_func=None) != 0:
-                        return self._read_eeprom(0, 1, log_on_error=False)[0] is not None
-            return False
+                        return self._record_startup_presence(self.is_eeprom_readable())
         except Exception as e:
             logger.log_warning(f'Failed to check presence of SFP {self.get_sdk_index()}: {e}')
-            return False
+        return self._record_startup_presence(False)
 
     def check_eeprom_ready_if_present(self):
         """
@@ -195,6 +194,10 @@ class ModuleXcvrMixin:
         presence_file = SFP_SYSFS_HW_PRESENT if self.is_sw_control() else SFP_SYSFS_PRESENT
         if utils.read_int_from_file(self._module_attr_path(presence_file), log_func=None) == 0:
             return True
+        return self.is_eeprom_readable()
+
+    def is_eeprom_readable(self):
+        """Probe the first EEPROM byte once without waiting for retries."""
         return self._read_eeprom(0, 1, log_on_error=False)[0] is not None
 
     def get_lpmode(self):

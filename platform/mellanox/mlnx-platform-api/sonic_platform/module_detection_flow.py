@@ -34,12 +34,13 @@ run one flow off one state machine and one action table without either class
 having to be in the other's ancestry.
 """
 
-import select
 import time
+from contextvars import ContextVar
 
 from sonic_py_common.logger import Logger
 
 from . import utils
+from .nvidia_sysfs_eeprom import EepromReadPending, RETRY_SLEEP_SEC, deferred_read_attempts
 from .device_data import DeviceDataManager
 from .module_xcvr import SFP_FW_CONTROL, SFP_SW_CONTROL
 from .module_sysfs import (
@@ -117,6 +118,9 @@ class ModuleDetectionFlow:
     `get_state`, `change_state` and `on_action`.
     """
 
+    # The shared state machine can run in startup callers or the poller.
+    # Only the latter supplies a place to resume interrupted power checks.
+    power_retries = ContextVar('power_retries', default=None)
     sm = None
     action_table = None
     wait_ready_task = None
@@ -161,6 +165,7 @@ class ModuleDetectionFlow:
               .add_transition(EVENT_RESET_DONE, STATE_POWERED_ON) \
               .add_transition(EVENT_NOT_PRESENT, STATE_NOT_PRESENT, ACTION_ON_CANCEL_WAIT)
             sm.add_state(STATE_POWERED_ON).set_entry_action(ACTION_ON_POWERED) \
+              .add_transition(EVENT_NOT_PRESENT, STATE_NOT_PRESENT) \
               .add_transition(EVENT_POWER_BAD, STATE_POWER_BAD) \
               .add_transition(EVENT_SW_CONTROL, STATE_SW_CONTROL) \
               .add_transition(EVENT_FW_CONTROL, STATE_FW_CONTROL)
@@ -246,6 +251,24 @@ class ModuleDetectionFlow:
 
     @classmethod
     def action_on_powered(cls, sfp):
+        retries = cls.power_retries.get()
+        if retries is None:
+            return cls._check_powered_module(sfp)
+
+        _, attempts = retries.pop(sfp, (None, {}))
+        token = deferred_read_attempts.set(attempts)
+        try:
+            cls._check_powered_module(sfp)
+        except EepromReadPending:
+            # An entry action may already have entered SW_CONTROL to check
+            # power. Keep the port unpublished until that check finishes.
+            sfp.change_state(STATE_POWERED_ON)
+            retries[sfp] = (time.monotonic() + RETRY_SLEEP_SEC, attempts)
+        finally:
+            deferred_read_attempts.reset(token)
+
+    @classmethod
+    def _check_powered_module(cls, sfp):
         if not sfp.get_power_good():
             logger.log_error(f'SFP {sfp.get_sdk_index()} is not in power good state')
             cls.on_event(sfp, EVENT_POWER_BAD)
@@ -333,95 +356,20 @@ class ModuleDetectionFlow:
         return [SFP_SYSFS_HW_PRESENT, SFP_SYSFS_POWER_GOOD]
 
     @staticmethod
-    def _target_poll_types(sfp):
-        """The sysfs nodes this module should be polling in its current state.
+    def poll_types(sfp):
+        """The sysfs nodes this module polls in its current state.
 
-        Both the initial registration and every later refresh derive their fd
-        set from here, so a node a module adds cannot be mistaken for a
-        leftover of a state it has left.
+        A missing presence node means the module itself is not ready. An extra
+        node is optional: a port whose interrupt node is missing still has
+        plug events worth polling.
 
         Args:
             sfp (object): the module to answer for
 
         Returns:
-            list: poll types, the state-dependent ones first
+            tuple: (required poll types, optional poll types)
         """
-        return ModuleDetectionFlow._presence_poll_types(sfp) + list(sfp.extra_poll_types)
-
-    @staticmethod
-    def get_fds_for_poling(sfp):
-        """Open the nodes this module polls in its current state.
-
-        A presence node that is not there yet means the module itself is not
-        ready, so it is handed back as None for the caller to back off on. An
-        extra node is optional - a port whose interrupt node is missing still
-        has plug events worth polling - so it is left out rather than failing
-        the whole registration.
-        """
-        fds = {poll_type: sfp.get_fd(poll_type)
-               for poll_type in ModuleDetectionFlow._presence_poll_types(sfp)}
-        for poll_type in sfp.extra_poll_types:
-            fd = sfp.get_fd(poll_type)
-            if fd is not None:
-                fds[poll_type] = fd
-        return fds
-
-    @staticmethod
-    def get_presence_fds_for_polling(sfp):
-        """Open the presence nodes only, leaving out the module's extra poll types.
-
-        For a reader that only follows plug state. The extra nodes belong to
-        get_change_event; a CPO port's interrupt is cleared by a read, so a
-        second reader would take faults away from it.
-        """
-        return {poll_type: sfp.get_fd(poll_type)
-                for poll_type in ModuleDetectionFlow._presence_poll_types(sfp)}
-
-    @staticmethod
-    def refresh_poll_obj(sfp, poll_obj, all_registered_fds, fds_before_first_poll=None):
-        """Refresh polling object and registered fds. This function is usually called when a cable plugin
-        event occurs. For example, user plugs out a software control module and replaces with a firmware
-        control cable. In such case, poll_obj was polling "hw_present" and "power_good" for software control,
-        and it needs to be changed to poll "present" for new control type which is firmware control.
-
-        Args:
-            sfp (object): the module whose fds are refreshed
-            poll_obj (object): poll object
-            all_registered_fds (dict): fds that have been registered to poll object
-            fds_before_first_poll (set): if given, the fds registered here are
-                added to it and the fds de-registered here are removed from it
-        """
-        # find fds registered by this SFP
-        current_registered_fds = {item[2]: (fileno, item[1]) for fileno, item in all_registered_fds.items() if item[0] is sfp}
-        logger.log_debug(f'SFP {sfp.sdk_index} registered fds are: {current_registered_fds}')
-        target_poll_types = ModuleDetectionFlow._target_poll_types(sfp)
-
-        for target_poll_type in target_poll_types:
-            if target_poll_type not in current_registered_fds:
-                # need add new fd for polling
-                logger.log_debug(f'SFP {sfp.sdk_index} is registering file descriptor: {target_poll_type}')
-                fd = sfp.get_fd(target_poll_type)
-                if fd is None:
-                    # Not there yet. Leave it unregistered so the next refresh
-                    # picks it up, rather than tearing down the whole poll set.
-                    logger.log_debug(f'SFP {sfp.sdk_index} has no node for: {target_poll_type}')
-                    continue
-                poll_obj.register(fd, select.POLLERR | select.POLLPRI)
-                all_registered_fds[fd.fileno()] = (sfp, fd, target_poll_type)
-                if fds_before_first_poll is not None:
-                    fds_before_first_poll.add(fd)
-            else:
-                # the fd is already in polling
-                current_registered_fds.pop(target_poll_type)
-
-        for _, item in current_registered_fds.items():
-            # Deregister poll, close fd
-            logger.log_debug(f'SFP {sfp.sdk_index} is de-registering file descriptor: {item}')
-            poll_obj.unregister(item[1])
-            all_registered_fds.pop(item[0])
-            if fds_before_first_poll is not None:
-                fds_before_first_poll.discard(item[1])
-            item[1].close()
+        return ModuleDetectionFlow._presence_poll_types(sfp), list(sfp.extra_poll_types)
 
     @staticmethod
     def is_dummy_event(sfp, fd_type, fd_value):
@@ -437,71 +385,81 @@ class ModuleDetectionFlow:
         """
         if fd_type == SFP_SYSFS_HW_PRESENT or fd_type == SFP_SYSFS_PRESENT:
             if fd_value == int(SFP_STATUS_INSERTED):
-                return sfp.state in (STATE_SW_CONTROL, STATE_FW_CONTROL, STATE_POWER_BAD,
+                return sfp.state in (STATE_POWERED_ON, STATE_SW_CONTROL, STATE_FW_CONTROL, STATE_POWER_BAD,
                                      STATE_POWER_LIMIT_ERROR, STATE_FCP_PRESENT, STATE_RESETTING)
             elif fd_value == int(SFP_STATUS_REMOVED):
                 return sfp.state in (STATE_NOT_PRESENT, STATE_FCP_NOT_PRESENT)
         elif fd_type == SFP_SYSFS_POWER_GOOD:
             if fd_value == 1:
-                return sfp.state in (STATE_SW_CONTROL, STATE_NOT_PRESENT, STATE_RESETTING)
+                return sfp.state in (STATE_POWERED_ON, STATE_SW_CONTROL, STATE_NOT_PRESENT, STATE_RESETTING)
             else:
                 return sfp.state in (STATE_POWER_BAD, STATE_POWER_LIMIT_ERROR, STATE_NOT_PRESENT)
         return False
 
     @staticmethod
     def wait_sfp_eeprom_ready(sfp_list, wait_time):
+        shutdown_event = utils.get_shutdown_event()
         not_ready_list = sfp_list
 
-        while wait_time > 0:
+        while wait_time > 0 and not shutdown_event.is_set():
             not_ready_list = [s for s in not_ready_list
                               if s.state == STATE_FW_CONTROL and s._read_eeprom(0, 1, False)[0] is None]
-            if not_ready_list:
-                time.sleep(EEPROM_READY_POLL_INTERVAL_SECONDS)
-                wait_time -= EEPROM_READY_POLL_INTERVAL_SECONDS
-            else:
+            if not not_ready_list or shutdown_event.wait(EEPROM_READY_POLL_INTERVAL_SECONDS):
                 return
+            wait_time -= EEPROM_READY_POLL_INTERVAL_SECONDS
 
-        for s in not_ready_list:
-            logger.log_error(f'SFP {s.sdk_index} eeprom is not ready')
+        if not shutdown_event.is_set():
+            for s in not_ready_list:
+                logger.log_error(f'SFP {s.sdk_index} eeprom is not ready')
 
     @classmethod
-    def initialize_sfp_modules(cls, sfp_list):
+    def initialize_sfp_modules(cls, sfp_list, wait=True):
         """Initialize all modules. Only applicable when module host management is enabled
 
         Args:
-            sfp_list (object): all sfps
+            sfp_list (object): the sfps to initialize, one per module
+            wait (bool): wait for the modules in reset. When False, the
+                caller handles their reset completions from the wait-ready task.
         """
+        shutdown = utils.get_shutdown_event()
+        if shutdown.is_set():
+            return
         wait_ready_task = cls.get_wait_ready_task()
         wait_ready_task.start_once()
 
         for s in sfp_list:
+            if shutdown.is_set():
+                return
             # A module that was initialized before (for example, before an ASIC
             # reset) is in a later state, which does not accept EVENT_START.
             cls.restart_detection_flow(s)
             cls.on_event(s, EVENT_START)
 
-        if not wait_ready_task.empty():
-            # Wait until wait_ready_task is up
-            while not wait_ready_task.is_alive():
-                pass
+        if not wait:
+            return
 
-            begin = time.monotonic()
-            while True:
-                ready_sfp_set = wait_ready_task.get_ready_set()
-                for sfp_index in ready_sfp_set:
-                    s = sfp_list[sfp_index]
-                    logger.log_debug(f'SFP {sfp_index} is recovered from resetting state')
-                    cls.on_event(s, EVENT_RESET_DONE)
-                elapse = time.monotonic() - begin
-                if elapse < MODULE_RESET_MAX_WAIT_SECONDS:
-                    time.sleep(MODULE_RESET_POLL_INTERVAL_SECONDS)
-                else:
-                    break
+        # An initialization can cover only some ASICs. Consume their completions
+        # by SDK index and leave the rest for the poller.
+        sfps = {s.sdk_index: s for s in sfp_list}
+        deadline = time.monotonic() + MODULE_RESET_MAX_WAIT_SECONDS
+        while not shutdown.is_set():
+            remaining = deadline - time.monotonic()
+            timeout = max(0, min(remaining, MODULE_RESET_POLL_INTERVAL_SECONDS))
+            if not wait_ready_task.wait_for_ready(sfps, timeout) or shutdown.is_set():
+                break
+            for sfp_index in wait_ready_task.get_ready_set(sfps):
+                logger.log_debug(f'SFP {sfp_index} is recovered from resetting state')
+                cls.on_event(sfps[sfp_index], EVENT_RESET_DONE)
+            if remaining <= 0:
+                break
+
+        if shutdown.is_set():
+            return
 
         # Verify that all modules are in a stable state
-        for index, s in enumerate(sfp_list):
+        for s in sfp_list:
             if not cls.in_stable_state(s):
-                logger.log_error(f'SFP {index} is not in stable state after initializing, state={s.state}')
-            logger.log_notice(f'SFP {index} is in state {s.state} after module initialization')
+                logger.log_error(f'SFP {s.sdk_index} is not in stable state after initializing, state={s.state}')
+            logger.log_notice(f'SFP {s.sdk_index} is in state {s.state} after module initialization')
 
         cls.wait_sfp_eeprom_ready(sfp_list, 2)

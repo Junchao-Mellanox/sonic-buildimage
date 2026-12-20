@@ -18,7 +18,7 @@
 
 """FaultIndicationTask - Mellanox-only CPO fault-indication thread.
 
-Started by Chassis.get_change_event() as soon as the CPO interrupt nodes
+Started by module_event.FaultInterruptForwarder as soon as the CPO interrupt nodes
 are registered, and runs as a daemon=True thread for the rest of the
 xcvrd process' lifetime.
 
@@ -57,7 +57,7 @@ try:
     import queue
     import threading
     import time
-    from datetime import datetime
+    from datetime import datetime, timezone
 
     from swsscommon import swsscommon
     from swsscommon.swsscommon import DBConnector
@@ -174,7 +174,7 @@ class FaultIndicationTask(threading.Thread):
         # Signal from stop() to run(). threading.Event is thread-safe.
         self._stop_event = threading.Event()
 
-        # Interrupt fan-in from Chassis.get_change_event(): one item
+        # Interrupt fan-in from module_event.FaultInterruptForwarder: one item
         # per interrupt observation, holding a ``(sfp, arrival_time)``
         # tuple. queue.Queue is thread-safe.
         self._interrupt_queue = queue.Queue()
@@ -220,7 +220,7 @@ class FaultIndicationTask(threading.Thread):
     def enqueue_interrupt(self, cpo_port, arrival_time):
         """Enqueue one CPO interrupt observation for processing.
 
-        Called from Chassis.get_change_event() on every interrupt
+        Called from module_event.FaultInterruptForwarder on every interrupt
         observation. Non-blocking. If run() is not yet in its main loop
         the item just sits in the queue until it is.
 
@@ -544,7 +544,7 @@ class FaultIndicationTask(threading.Thread):
         if cpo_port is None:
             return
 
-        arrival = datetime.utcnow()
+        arrival = datetime.now(timezone.utc).replace(tzinfo=None)
 
         tokens, code_by_token = self._read_els_lane_code_tokens(cpo_port)
         # Doubles as the cause set _report_one_bank below consults when it

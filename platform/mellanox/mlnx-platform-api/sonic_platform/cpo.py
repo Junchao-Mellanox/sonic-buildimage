@@ -140,6 +140,14 @@ class CpoPort(ModuleXcvrMixin, ModuleSysfsMixin, CpoBase):
     def get_asic_id(self):
         return self.asic_id
 
+    def is_cpo(self):
+        return True
+
+    def get_port_indices(self):
+        """Return the contiguous front-panel indices of this OE's banks."""
+        first_index = self.index - self.bank_id
+        return list(range(first_index, first_index + self.NUMBER_OF_BANKS))
+
     def is_replaceable(self):
         """The optical engine is co-packaged with the ASIC, so a CPO port
         cannot be replaced in the field the way a pluggable module can.
@@ -178,18 +186,12 @@ class CpoPort(ModuleXcvrMixin, ModuleSysfsMixin, CpoBase):
         """
         ModuleDetectionFlow.action_table[action_name](self)
 
-    def fill_change_event(self, port_dict):
-        """One physical OE fans out to NUMBER_OF_BANKS contiguous logical
-        ports starting at self.index (= bank 0 of this vModule).
-        """
+    def get_change_event_status(self):
+        """Return the event status for the current module detection state."""
         if self.state == STATE_NOT_PRESENT:
-            value = SFP_STATUS_REMOVED
-        elif self.state == STATE_SW_CONTROL or self.state == STATE_FW_CONTROL:
-            value = SFP_STATUS_INSERTED
-        elif self.state == STATE_POWER_BAD or self.state == STATE_POWER_LIMIT_ERROR:
-            value = str(SfpBase.SFP_ERROR_BIT_POWER_BUDGET_EXCEEDED
-                        | SfpBase.SFP_STATUS_BIT_INSERTED)
-        else:
-            return
-        for i in range(self.NUMBER_OF_BANKS):
-            port_dict[self.index + i] = value
+            return SFP_STATUS_REMOVED
+        if self.state == STATE_SW_CONTROL or self.state == STATE_FW_CONTROL:
+            return SFP_STATUS_INSERTED
+        if self.state == STATE_POWER_BAD or self.state == STATE_POWER_LIMIT_ERROR:
+            return str(SfpBase.SFP_ERROR_BIT_POWER_BUDGET_EXCEEDED | SfpBase.SFP_STATUS_BIT_INSERTED)
+        return None

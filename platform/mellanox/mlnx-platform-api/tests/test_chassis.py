@@ -16,7 +16,6 @@
 # limitations under the License.
 #
 
-import itertools
 import os
 import random
 import sys
@@ -38,9 +37,8 @@ import sonic_platform.chassis
 from sonic_platform_base.sfp_base import SfpBase
 from sonic_platform.chassis import Chassis, SmartSwitchChassis
 from sonic_platform.device_data import DeviceDataManager
-from sonic_platform import module_detection_flow as mdf
+from sonic_platform import module_event
 from sonic_platform.module_detection_flow import ModuleDetectionFlow
-from sonic_platform.module_sysfs import SFP_SYSFS_INTERRUPT
 
 sonic_platform.chassis.extract_RJ45_ports_index = mock.MagicMock(return_value=[])
 sonic_platform.chassis.build_cpo_port_map = mock.MagicMock(return_value=None)
@@ -252,12 +250,13 @@ class TestChassis:
         sonic_platform.chassis.build_cpo_port_map = mock.MagicMock(return_value=None)
         sonic_platform.chassis.build_cpo_service_port_map = mock.MagicMock(return_value=None)
 
-    def test_sfp_list_for_polling_without_cpo_ports_does_not_import_cpo(self):
-        """Every Mellanox platform builds this list at its first SFP access, and
-        the CPO module needs sonic-platform-common CPO support that a platform
-        without CPO ports does not have to carry."""
+    def test_polling_and_routing_without_cpo_ports_do_not_import_cpo(self):
+        """Pluggable-only platforms can poll and route events with no CPO support."""
         chassis = Chassis()
         chassis._sfp_list = [mock.MagicMock() for _ in range(3)]
+        for port in chassis._sfp_list:
+            port.is_cpo.return_value = False
+            port.get_port_indices.return_value = [port.index]
 
         cpo_module = sys.modules.pop('sonic_platform.cpo', None)
         had_attr = hasattr(sonic_platform, 'cpo')
@@ -265,6 +264,12 @@ class TestChassis:
         try:
             with mock.patch.dict(sys.modules, {'sonic_platform.cpo': None}):
                 assert chassis.get_sfp_list_for_polling() == chassis._sfp_list
+                router = module_event.ModuleEventRouter()
+                port = chassis._sfp_list[0]
+                event = module_event.ModuleEvent(port, '0', None)
+                assert router.route([event]) == {
+                    module_event.SFP_KEY: [module_event.PortEvent((port.index,), '0', None)]
+                }
         finally:
             if cpo_module is not None:
                 sys.modules['sonic_platform.cpo'] = cpo_module
@@ -755,14 +760,14 @@ class TestChassis:
         sfp.sdk_index = sdk_index
         sfp.index = sdk_index + 1
         sfp.asic_id = asic_id
+        sfp.is_cpo.return_value = False
         return sfp
 
     def _make_cpo_bank_ports(self, chassis, oe_id, first_index, asic_id='asic0'):
         """The four ports of one OE, one per bank, listed in the CPO port map of the chassis."""
         from sonic_platform.cpo import CpoPort
-        if not chassis._cpo_port_map_inited:
+        if not chassis.cpo_port_map:
             chassis._cpo_port_map = {}
-            chassis._cpo_port_map_inited = True
         ports = []
         for bank_id in range(4):
             port = MagicMock(spec=CpoPort)
@@ -770,98 +775,10 @@ class TestChassis:
             port.sdk_index = oe_id
             port.bank_id = bank_id
             port.asic_id = asic_id
+            port.is_cpo.return_value = True
             chassis._cpo_port_map[port.index - 1] = (oe_id, oe_id, bank_id)
             ports.append(port)
         return ports
-
-    def test_disable_polling_for_asic_removes_only_target_fds(self):
-        chassis = Chassis()
-        sfp_a0 = self._make_sfp(0, 'asic0')
-        sfp_a1 = self._make_sfp(8, 'asic1')
-        chassis._asic_modules_dict = {'asic0': {sfp_a0}, 'asic1': {sfp_a1}}
-        chassis.poll_obj = mock.MagicMock()
-        fd_a0 = mock.MagicMock()
-        fd_a1 = mock.MagicMock()
-        chassis.registered_fds = {
-            10: (sfp_a0, fd_a0, 'hw_present'),
-            20: (sfp_a1, fd_a1, 'hw_present'),
-        }
-
-        chassis._disable_polling_for_asic('asic1')
-
-        chassis.poll_obj.unregister.assert_called_once_with(fd_a1)
-        fd_a1.close.assert_called_once()
-        fd_a0.close.assert_not_called()
-        assert 10 in chassis.registered_fds
-        assert 20 not in chassis.registered_fds
-
-    def test_disable_polling_for_asic_no_poll_obj_is_noop(self):
-        chassis = Chassis()
-        chassis.poll_obj = None
-        chassis.registered_fds = {1: (0, mock.MagicMock(), 'hw_present')}
-        chassis._asic_modules_dict = {'asic0': {self._make_sfp(0)}}
-
-        chassis._disable_polling_for_asic('asic0')
-
-        assert chassis.registered_fds == {1: chassis.registered_fds[1]}
-
-    def test_enable_polling_for_asic_calls_refresh(self):
-        chassis = Chassis()
-        sfp = self._make_sfp(3, 'asic0')
-        chassis._asic_modules_dict = {'asic0': {sfp}}
-        chassis.get_sfp_list_for_polling = mock.MagicMock(return_value=[sfp])
-        chassis.poll_obj = mock.MagicMock()
-        chassis.registered_fds = {}
-
-        with mock.patch.object(DeviceDataManager, 'is_module_host_management_mode', return_value=True), \
-             mock.patch.object(ModuleDetectionFlow, 'refresh_poll_obj') as refresh:
-            chassis._enable_polling_for_asic('asic0')
-
-        refresh.assert_called_once_with(sfp, chassis.poll_obj, chassis.registered_fds,
-                                        chassis._fds_before_first_poll)
-
-    def test_enable_polling_for_asic_registers_one_port_per_oe(self):
-        """The banks of an OE share one sx_core module, so its nodes are
-        registered on the bank 0 port only - when the ASIC comes back just like
-        on the first registration. Registering all four would poll each node
-        four times and report every event four times."""
-        chassis = Chassis()
-        banks = self._make_cpo_bank_ports(chassis, oe_id=0, first_index=1)
-        service = self._make_sfp(16, 'asic0')
-        chassis._asic_modules_dict = {'asic0': set(banks) | {service}}
-        chassis.poll_obj = mock.MagicMock()
-        chassis.registered_fds = {}
-
-        with mock.patch.object(DeviceDataManager, 'is_module_host_management_mode', return_value=True), \
-             mock.patch.object(ModuleDetectionFlow, 'refresh_poll_obj') as refresh:
-            chassis._enable_polling_for_asic('asic0')
-
-        assert refresh.call_count == 2
-        assert {call.args[0] for call in refresh.call_args_list} == {banks[0], service}
-
-    def test_enable_polling_for_asic_legacy_filters_the_first_poll_event(self):
-        """The legacy poll loop looks up the state stored before the first poll
-        by port object, so the dummy event SDK sends on the re-registered fd
-        must be dropped instead of being reported to xcvrd."""
-        chassis = Chassis()
-        sfp = self._make_sfp(0, 'asic0')
-        sfp.get_module_status.return_value = '1'
-        fd = MagicMock()
-        fd.fileno.return_value = 10
-        sfp.get_fd_for_polling_legacy.return_value = fd
-        chassis._asic_modules_dict = {'asic0': {sfp}}
-        chassis.poll_obj = MagicMock()
-        chassis.poll_obj.poll.return_value = [(10, 0)]
-        chassis.registered_fds = {}
-        chassis.sfp_states_before_first_poll = {}
-
-        with mock.patch.object(DeviceDataManager, 'is_module_host_management_mode', return_value=False):
-            chassis._enable_polling_for_asic('asic0')
-        assert chassis.sfp_states_before_first_poll == {sfp: '1'}
-
-        with mock.patch('sonic_platform.chassis.time.monotonic', side_effect=itertools.count()):
-            assert chassis.get_change_event_legacy(timeout=1) == {'sfp': {}}
-        assert chassis.sfp_states_before_first_poll == {}
 
     def test_get_sfp_list_for_polling_keeps_bank_0_of_each_oe(self):
         chassis = Chassis()
@@ -871,213 +788,6 @@ class TestChassis:
         chassis._sfp_list = [None] * 4 + [service]
 
         assert chassis.get_sfp_list_for_polling() == [banks[0], service]
-
-    def test_enable_polling_for_asic_swallows_refresh_errors(self):
-        chassis = Chassis()
-        sfp = self._make_sfp(3, 'asic0')
-        chassis._asic_modules_dict = {'asic0': {sfp}}
-        chassis.get_sfp_list_for_polling = mock.MagicMock(return_value=[sfp])
-        chassis.poll_obj = mock.MagicMock()
-        chassis.registered_fds = {}
-
-        # Should not raise
-        with mock.patch.object(DeviceDataManager, 'is_module_host_management_mode', return_value=True), \
-             mock.patch.object(ModuleDetectionFlow, 'refresh_poll_obj',
-                               side_effect=RuntimeError('boom')) as refresh:
-            chassis._enable_polling_for_asic('asic0')
-        refresh.assert_called_once()
-
-    def test_enable_polling_for_asic_registers_only_polled_ports(self):
-        # All banks of a CPO OE are filed under the ASIC, but only bank 0 is polled
-        chassis = Chassis()
-        bank0, bank1 = self._make_cpo_bank_ports(chassis, oe_id=0, first_index=1)[:2]
-        other_asic = self._make_sfp(8, 'asic1')
-        chassis._asic_modules_dict = {'asic0': {bank0, bank1}, 'asic1': {other_asic}}
-        chassis.poll_obj = mock.MagicMock()
-        chassis.registered_fds = {}
-
-        with mock.patch.object(DeviceDataManager, 'is_module_host_management_mode', return_value=True), \
-             mock.patch.object(ModuleDetectionFlow, 'refresh_poll_obj') as refresh:
-            chassis._enable_polling_for_asic('asic0')
-
-        refresh.assert_called_once_with(bank0, chassis.poll_obj, chassis.registered_fds,
-                                        chassis._fds_before_first_poll)
-
-    def test_enable_polling_for_asic_legacy_keys_first_poll_state_by_port(self):
-        # The legacy poll loop looks the state before the first poll up by the port
-        chassis = Chassis()
-        sfp = self._make_sfp(3, 'asic0')
-        sfp.get_module_status.return_value = '1'
-        fd = mock.MagicMock()
-        fd.fileno.return_value = 7
-        sfp.get_fd_for_polling_legacy.return_value = fd
-        chassis._asic_modules_dict = {'asic0': {sfp}}
-        chassis._all_ports = mock.MagicMock(return_value=[sfp])
-        chassis.poll_obj = mock.MagicMock()
-        chassis.registered_fds = {}
-        chassis.sfp_states_before_first_poll = {}
-
-        with mock.patch.object(DeviceDataManager, 'is_module_host_management_mode', return_value=False):
-            chassis._enable_polling_for_asic('asic0')
-
-        assert chassis.sfp_states_before_first_poll == {sfp: '1'}
-        assert chassis.registered_fds == {7: (sfp, fd)}
-
-    def _setup_get_asic_change_event(self, chassis, asic_count, ready_value, sfps_by_asic):
-        """Prepare mocks shared by get_asic_change_event tests.
-
-        Forces a delta between previous and current asicN_ready states for
-        asic1 (1-based file naming -> asic_index 0).
-        """
-        DeviceDataManager.get_asic_count = mock.MagicMock(return_value=asic_count)
-        chassis._asic_modules_dict = sfps_by_asic
-        chassis.module_host_mgmt_initializer = mock.MagicMock()
-        chassis._last_asic_ready_states = {f'asic{i}_ready': '1' for i in range(1, asic_count + 1)}
-
-        watcher = mock.MagicMock()
-        watcher.wait_for_events.return_value = []
-        capture = {f'asic{i}_ready': '1' for i in range(1, asic_count + 1)}
-        capture['asic1_ready'] = str(ready_value)
-        return watcher, capture
-
-    @mock.patch('sonic_platform.chassis.os.path.exists', return_value=True)
-    @mock.patch('sonic_platform.chassis.utils.read_int_from_file')
-    @mock.patch('sonic_platform.chassis.InotifyEventHelper')
-    def test_get_asic_change_event_down_disables_and_cancels_waits(
-            self, mock_inotify_cls, mock_read_int, _mock_exists):
-        chassis = Chassis()
-        sfp_a0 = self._make_sfp(0, 'asic0')
-        watcher, capture = self._setup_get_asic_change_event(
-            chassis, asic_count=1, ready_value=0, sfps_by_asic={'asic0': {sfp_a0}})
-        mock_inotify_cls.return_value = watcher
-        chassis.capture_current_asic_states = mock.MagicMock(return_value=capture)
-        mock_read_int.return_value = 0  # asic file content -> not ready
-
-        chassis._disable_polling_for_asic = mock.MagicMock()
-        chassis._enable_polling_for_asic = mock.MagicMock()
-
-        wait_ready_task = mock.MagicMock()
-        with mock.patch.object(ModuleDetectionFlow, 'get_wait_ready_task', return_value=wait_ready_task), \
-             mock.patch.object(DeviceDataManager, 'is_module_host_management_mode', return_value=True):
-            changes = chassis.get_asic_change_event(timeout=1)
-
-        # keyed by 1-based physical port index
-        assert changes == {'1': '0'}
-        wait_ready_task.cancel_wait.assert_called_once_with(0)
-        chassis._disable_polling_for_asic.assert_called_once_with('asic0')
-        chassis._enable_polling_for_asic.assert_not_called()
-        chassis.module_host_mgmt_initializer.set_asic_ready_value.assert_called_once_with(0, False)
-
-    @mock.patch('sonic_platform.chassis.os.path.exists', return_value=True)
-    @mock.patch('sonic_platform.chassis.utils.read_int_from_file')
-    @mock.patch('sonic_platform.chassis.InotifyEventHelper')
-    def test_get_asic_change_event_is_keyed_by_port_index_on_a_cpo_platform(
-            self, mock_inotify_cls, mock_read_int, _mock_exists):
-        """Two OEs of four banks each and the service port: SDK modules 0, 1
-        and 2, but front panel ports 1..8 and 9."""
-        chassis = Chassis()
-        ports = set()
-        for oe_id in range(2):
-            for bank_id in range(4):
-                port = self._make_sfp(oe_id, 'asic0')
-                port.index = oe_id * 4 + bank_id + 1
-                ports.add(port)
-        service = self._make_sfp(2, 'asic0')
-        service.index = 9
-        watcher, capture = self._setup_get_asic_change_event(
-            chassis, asic_count=1, ready_value=0, sfps_by_asic={'asic0': ports | {service}})
-        mock_inotify_cls.return_value = watcher
-        chassis.capture_current_asic_states = mock.MagicMock(return_value=capture)
-        mock_read_int.return_value = 0  # asic file content -> not ready
-
-        chassis._disable_polling_for_asic = mock.MagicMock()
-        wait_ready_task = mock.MagicMock()
-        with mock.patch.object(ModuleDetectionFlow, 'get_wait_ready_task', return_value=wait_ready_task), \
-             mock.patch.object(DeviceDataManager, 'is_module_host_management_mode', return_value=True):
-            changes = chassis.get_asic_change_event(timeout=1)
-
-        assert changes == {str(index): '0' for index in range(1, 10)}
-        # the reset waits are per sx_core module, so they stay on the SDK index
-        assert {call.args[0] for call in wait_ready_task.cancel_wait.call_args_list} == {0, 1, 2}
-
-    @mock.patch('sonic_platform.chassis.os.path.exists', return_value=True)
-    @mock.patch('sonic_platform.chassis.utils.read_int_from_file')
-    @mock.patch('sonic_platform.chassis.InotifyEventHelper')
-    def test_get_asic_change_event_up_enables_polling(
-            self, mock_inotify_cls, mock_read_int, _mock_exists):
-        chassis = Chassis()
-        sfp_a0 = self._make_sfp(0, 'asic0')
-        watcher, capture = self._setup_get_asic_change_event(
-            chassis, asic_count=1, ready_value=1, sfps_by_asic={'asic0': {sfp_a0}})
-        # Previous state was not ready -> delta will be detected
-        chassis._last_asic_ready_states = {'asic1_ready': '0'}
-        mock_inotify_cls.return_value = watcher
-        chassis.capture_current_asic_states = mock.MagicMock(return_value=capture)
-        mock_read_int.return_value = 1  # asic file content -> ready
-
-        chassis._disable_polling_for_asic = mock.MagicMock()
-        chassis._enable_polling_for_asic = mock.MagicMock()
-
-        wait_ready_task = mock.MagicMock()
-        with mock.patch.object(ModuleDetectionFlow, 'get_wait_ready_task', return_value=wait_ready_task), \
-             mock.patch.object(DeviceDataManager, 'is_module_host_management_mode', return_value=True):
-            changes = chassis.get_asic_change_event(timeout=1)
-
-        # keyed by 1-based physical port index
-        assert changes == {'1': '1'}
-        chassis._enable_polling_for_asic.assert_called_once_with('asic0')
-        chassis._disable_polling_for_asic.assert_not_called()
-        wait_ready_task.cancel_wait.assert_not_called()
-        chassis.module_host_mgmt_initializer.set_asic_ready_value.assert_called_once_with(0, True)
-
-    @mock.patch('sonic_platform.chassis.os.path.exists', return_value=True)
-    @mock.patch('sonic_platform.chassis.utils.read_int_from_file', return_value=1)
-    @mock.patch('sonic_platform.chassis.InotifyEventHelper')
-    def test_get_asic_change_event_no_change_no_helpers(
-            self, mock_inotify_cls, _mock_read_int, _mock_exists):
-        chassis = Chassis()
-        DeviceDataManager.get_asic_count = mock.MagicMock(return_value=1)
-        chassis._asic_modules_dict = {'asic0': set()}
-        chassis.module_host_mgmt_initializer = mock.MagicMock()
-        chassis._last_asic_ready_states = {'asic1_ready': '1'}
-
-        watcher = mock.MagicMock()
-        watcher.wait_for_events.return_value = []
-        mock_inotify_cls.return_value = watcher
-        chassis.capture_current_asic_states = mock.MagicMock(return_value={'asic1_ready': '1'})
-
-        chassis._disable_polling_for_asic = mock.MagicMock()
-        chassis._enable_polling_for_asic = mock.MagicMock()
-
-        with mock.patch.object(ModuleDetectionFlow, 'get_wait_ready_task') as mock_get_task:
-            changes = chassis.get_asic_change_event(timeout=1)
-            mock_get_task.assert_not_called()
-
-        assert changes == {}
-        chassis._disable_polling_for_asic.assert_not_called()
-        chassis._enable_polling_for_asic.assert_not_called()
-
-    @pytest.mark.parametrize('host_mgmt_mode', [True, False])
-    @pytest.mark.parametrize('asic_events, expected_sfp_events', [({}, {}), ({'1': '0'}, {'1': '0'})])
-    @mock.patch('sonic_platform.chassis.select.poll')
-    def test_get_change_event_sfp_not_initialized(self, mock_poll, asic_events, expected_sfp_events, host_mgmt_mode):
-        chassis = Chassis()
-        sfp = self._make_sfp(0)
-        sfp.get_fd_for_polling_legacy.return_value = None
-        chassis._sfp_list = [sfp]
-        chassis._last_asic_ready_states = {}
-        chassis.poll_obj = None
-        chassis.sfp_wait_ready_and_initialize = mock.MagicMock()
-        chassis.get_asic_change_event = mock.MagicMock(return_value=asic_events)
-        with mock.patch.object(DeviceDataManager, 'is_module_host_management_mode', return_value=host_mgmt_mode), \
-                mock.patch.object(ModuleDetectionFlow, 'get_fds_for_poling',
-                                  return_value={'hw_present': None}) as mock_get_fds:
-            assert chassis.get_change_event(1000) == (True, {'sfp': expected_sfp_events})
-        assert chassis.poll_obj is None
-        if host_mgmt_mode:
-            mock_get_fds.assert_called_once_with(sfp)
-        else:
-            sfp.get_fd_for_polling_legacy.assert_called_once()
 
     @mock.patch('sonic_platform.thermal.initialize_chassis_thermals')
     @mock.patch('sonic_platform.chassis.utils.ensure_sysfs_labels_ready')
@@ -1153,260 +863,3 @@ class TestChassis:
 
         mock_ensure.assert_called_once()
         assert len(chassis._fan_drawer_list) == 1
-
-class TestElsfpChangeEvent:
-    """The laser source event source exists to be scoped: its own poll object
-    over its own fds. These cover the ways that scoping can be lost, and how it
-    reads the detection nodes it shares with the module detection flow.
-    """
-
-    @staticmethod
-    def _make_cpo_port(index, oe_id, asic_id='asic0'):
-        port = mock.MagicMock()
-        port.index = index
-        port.oe_id = oe_id
-        port.els_id = oe_id
-        port.bank_id = (index - 1) % 4
-        port.NUMBER_OF_BANKS = 4
-        port.get_asic_id.return_value = asic_id
-        return port
-
-    def _make_oe_ports(self, oe_count):
-        return [self._make_cpo_port(i + 1, oe_id=i // 4) for i in range(oe_count * 4)]
-
-    @staticmethod
-    def _make_fd(value):
-        fd = mock.MagicMock()
-        fd.read.return_value = value
-        return fd
-
-    def _make_chassis(self, ports):
-        chassis = Chassis()
-        chassis._cpo_list = ports
-        chassis.sfp_wait_ready_and_initialize = mock.MagicMock()
-        return chassis
-
-    @staticmethod
-    def _sw_control_fds(hw_present='1', power_good='1'):
-        """What the detection flow polls under software control, fresh per call."""
-        return lambda port: {
-            'hw_present': TestElsfpChangeEvent._make_fd(hw_present),
-            'power_good': TestElsfpChangeEvent._make_fd(power_good),
-        }
-
-    def _poll_once(self, chassis, fds_for_poling, fire, after_registration=None):
-        """Register, then fire the nodes fire() picks once and go quiet."""
-        with mock.patch('sonic_platform.chassis.select.poll') as mock_poll, \
-                mock.patch.object(ModuleDetectionFlow, 'get_presence_fds_for_polling', side_effect=fds_for_poling):
-            poll_obj = mock_poll.return_value
-            assert chassis._register_els_fds() is True
-            fired = fire(chassis.els_registered_fds)
-            if after_registration:
-                after_registration(chassis.els_registered_fds)
-            pending = [[(fileno, 0) for fileno in fired]]
-            poll_obj.poll.side_effect = lambda *_: pending.pop(0) if pending else []
-            return chassis.get_elsfp_change_event(timeout=1)[1]
-
-    @staticmethod
-    def _nodes(registered, fd_type):
-        return [fileno for fileno, entry in registered.items() if entry[2] == fd_type]
-
-    def test_the_detection_nodes_are_registered_on_bank_0_of_each_vmodule_only(self):
-        """Four ports share an OE and therefore its nodes. Registering per port
-        would poll each node four times and quadruple every event, and bank 0 is
-        the port whose state picks the nodes."""
-        ports = self._make_oe_ports(2)
-        chassis = self._make_chassis([None] + ports)
-
-        with mock.patch('sonic_platform.chassis.select.poll') as mock_poll, \
-                mock.patch.object(ModuleDetectionFlow, 'get_presence_fds_for_polling',
-                                  side_effect=self._sw_control_fds()) as get_fds:
-            assert chassis._register_els_fds() is True
-
-        # 8 ports over 2 OEs -> 2 vModules x (hw_present, power_good)
-        assert [call.args[0] for call in get_fds.call_args_list] == [ports[0], ports[4]]
-        assert mock_poll.return_value.register.call_count == 4
-        assert sorted((entry[0].index, entry[2]) for entry in chassis.els_registered_fds.values()) == \
-            [(1, 'hw_present'), (1, 'power_good'), (5, 'hw_present'), (5, 'power_good')]
-
-    def test_the_cpo_fault_interrupt_node_is_never_opened(self):
-        """get_change_event owns the interrupt node and a read clears it, so a
-        second reader would steal faults and report them as plug events."""
-        ports = self._make_oe_ports(1)
-        for port in ports:
-            port.state = mdf.STATE_SW_CONTROL
-            port.extra_poll_types = (SFP_SYSFS_INTERRUPT,)
-            port.get_fd.side_effect = lambda name: self._make_fd('1')
-        chassis = self._make_chassis(ports)
-
-        with mock.patch('sonic_platform.chassis.select.poll'):
-            assert chassis._register_els_fds() is True
-
-        assert sorted(entry[2] for entry in chassis.els_registered_fds.values()) == ['hw_present', 'power_good']
-        assert SFP_SYSFS_INTERRUPT not in [call.args[0] for call in ports[0].get_fd.call_args_list]
-
-    def test_it_does_not_touch_the_shared_poll_object(self):
-        """Sharing get_change_event's poll object is what made two state tasks
-        collide inside poll(), so this must leave it alone."""
-        chassis = self._make_chassis(self._make_oe_ports(1))
-        chassis.poll_obj = None
-        chassis.registered_fds = None
-
-        with mock.patch('sonic_platform.chassis.select.poll'), \
-                mock.patch.object(ModuleDetectionFlow, 'get_presence_fds_for_polling',
-                                  side_effect=self._sw_control_fds()):
-            chassis._register_els_fds()
-
-        assert chassis.poll_obj is None
-        assert chassis.registered_fds is None
-        assert chassis.els_poll_obj is not None
-
-    def test_too_early_reports_nothing_rather_than_half_registering(self):
-        """A port whose sysfs is not up yet answers None, and a partly built
-        poll object would go on being used as if it were complete."""
-        ports = self._make_oe_ports(2)
-        chassis = self._make_chassis(ports)
-        opened = []
-
-        def fds_for_poling(port):
-            fds = {'hw_present': self._make_fd('1'),
-                   'power_good': None if port is ports[4] else self._make_fd('1')}
-            opened.extend(fd for fd in fds.values() if fd is not None)
-            return fds
-
-        with mock.patch('sonic_platform.chassis.select.poll'), \
-                mock.patch.object(ModuleDetectionFlow, 'get_presence_fds_for_polling', side_effect=fds_for_poling):
-            assert chassis._register_els_fds() is False
-
-        assert chassis.els_poll_obj is None
-        assert chassis.els_registered_fds is None
-        # nothing opened on the way is left behind
-        assert all(fd.close.called for fd in opened)
-
-    def test_the_first_poll_dummy_event_is_ignored(self):
-        """The SDK fires every node once on first poll. Reporting that as a real
-        change would make every consumer re-read all its static pages at start."""
-        chassis = self._make_chassis(self._make_oe_ports(1))
-
-        events = self._poll_once(chassis, self._sw_control_fds(), fire=lambda registered: list(registered))
-
-        assert events == {'elsfp': {}}
-
-    def test_hw_present_dropping_is_reported_as_removed_for_every_bank_of_the_oe(self):
-        """All four banks sit behind the node that changed, so all four need to
-        hear about it."""
-        chassis = self._make_chassis(self._make_oe_ports(1))
-
-        def drop_hw_present(registered):
-            for fileno in self._nodes(registered, 'hw_present'):
-                registered[fileno][1].read.return_value = '0'
-
-        events = self._poll_once(chassis, self._sw_control_fds(),
-                                 fire=lambda registered: self._nodes(registered, 'hw_present'),
-                                 after_registration=drop_hw_present)
-
-        assert events == {'elsfp': {1: '0', 2: '0', 3: '0', 4: '0'}}
-
-    def test_power_good_dropping_is_reported_as_a_power_error(self):
-        """Power bad is what CpoPort.fill_change_event reports as the power
-        budget error, so this stream must say the same."""
-        chassis = self._make_chassis(self._make_oe_ports(1))
-
-        def drop_power_good(registered):
-            for fileno in self._nodes(registered, 'power_good'):
-                registered[fileno][1].read.return_value = '0'
-
-        events = self._poll_once(chassis, self._sw_control_fds(),
-                                 fire=lambda registered: self._nodes(registered, 'power_good'),
-                                 after_registration=drop_power_good)
-
-        power_error = str(SfpBase.SFP_ERROR_BIT_POWER_BUDGET_EXCEEDED | SfpBase.SFP_STATUS_BIT_INSERTED)
-        assert events == {'elsfp': {index: power_error for index in (1, 2, 3, 4)}}
-
-    def test_power_good_recovering_is_reported_as_inserted(self):
-        chassis = self._make_chassis(self._make_oe_ports(1))
-
-        def raise_power_good(registered):
-            for fileno in self._nodes(registered, 'power_good'):
-                registered[fileno][1].read.return_value = '1'
-
-        events = self._poll_once(chassis, self._sw_control_fds(power_good='0'),
-                                 fire=lambda registered: self._nodes(registered, 'power_good'),
-                                 after_registration=raise_power_good)
-
-        assert events == {'elsfp': {1: '1', 2: '1', 3: '1', 4: '1'}}
-
-    def test_a_firmware_control_error_carries_its_description(self):
-        """Under firmware control only present is polled, and its error value
-        is decoded the same way the detection flow decodes it."""
-        ports = self._make_oe_ports(1)
-        ports[0].get_error_info_from_sdk_error_type.return_value = ('6', 'Power budget exceeded')
-        chassis = self._make_chassis(ports)
-
-        def present_error(registered):
-            for fileno in self._nodes(registered, 'present'):
-                registered[fileno][1].read.return_value = '2'
-
-        events = self._poll_once(chassis, lambda port: {'present': self._make_fd('1')},
-                                 fire=lambda registered: self._nodes(registered, 'present'),
-                                 after_registration=present_error)
-
-        assert events == {
-            'elsfp': {1: '6', 2: '6', 3: '6', 4: '6'},
-            'elsfp_error': {1: 'Power budget exceeded', 2: 'Power budget exceeded',
-                            3: 'Power budget exceeded', 4: 'Power budget exceeded'},
-        }
-
-    def test_a_node_that_cannot_be_read_is_skipped(self):
-        """A read error on one node must not take the other nodes down with it."""
-        chassis = self._make_chassis(self._make_oe_ports(2))
-
-        def break_oe0_and_drop_oe1(registered):
-            for fileno in self._nodes(registered, 'hw_present'):
-                port, fd, _ = registered[fileno]
-                if port.oe_id == 0:
-                    fd.read.side_effect = OSError(22, 'Invalid argument')
-                else:
-                    fd.read.return_value = '0'
-
-        events = self._poll_once(chassis, self._sw_control_fds(),
-                                 fire=lambda registered: self._nodes(registered, 'hw_present'),
-                                 after_registration=break_oe0_and_drop_oe1)
-
-        assert events == {'elsfp': {5: '0', 6: '0', 7: '0', 8: '0'}}
-
-    def test_a_node_that_keeps_failing_backs_off_instead_of_spinning(self):
-        """A node that failed to read stays ready, so poll() hands it back at
-        once. Without the back-off of the main poller the loop spins at full
-        CPU and logs a warning per pass until the timeout."""
-        import errno
-        from sonic_platform.chassis import MALFUNCTION_SYSFS_READ_ERROR_DELAY_SECS
-
-        chassis = self._make_chassis(self._make_oe_ports(1))
-        clock = [0.0]
-
-        def monotonic():
-            clock[0] += 0.001
-            return clock[0]
-
-        def sleep(secs):
-            clock[0] += secs
-
-        with mock.patch('sonic_platform.chassis.select.poll') as mock_poll, \
-                mock.patch.object(ModuleDetectionFlow, 'get_presence_fds_for_polling',
-                                  side_effect=self._sw_control_fds()), \
-                mock.patch('sonic_platform.chassis.time.monotonic', side_effect=monotonic), \
-                mock.patch('sonic_platform.chassis.time.sleep', side_effect=sleep) as mock_sleep, \
-                mock.patch('sonic_platform.chassis.logger') as mock_logger:
-            poll_obj = mock_poll.return_value
-            assert chassis._register_els_fds() is True
-            broken = self._nodes(chassis.els_registered_fds, 'hw_present')[0]
-            chassis.els_registered_fds[broken][1].read.side_effect = OSError(errno.EBUSY, 'Device or resource busy')
-            poll_obj.poll.return_value = [(broken, 0)]
-
-            assert chassis.get_elsfp_change_event(timeout=1000) == (True, {'elsfp': {}})
-
-        assert poll_obj.poll.call_count == 2
-        assert [call.args[0] for call in mock_sleep.call_args_list] == \
-            pytest.approx([MALFUNCTION_SYSFS_READ_ERROR_DELAY_SECS] * 2, abs=0.01)
-        assert mock_logger.log_warning.call_count == 2

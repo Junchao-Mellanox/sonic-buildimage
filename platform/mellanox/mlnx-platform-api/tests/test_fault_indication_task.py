@@ -19,7 +19,7 @@
 import contextlib
 import os
 import sys
-from datetime import datetime
+from datetime import datetime, timezone
 
 import pytest
 from unittest import mock
@@ -1332,7 +1332,7 @@ class TestSweep:
                                              TS_1508_STR}), \
              mock.patch.object(fit_module, 'datetime') as m_dt, \
              mock.patch.object(task, '_emit') as m_emit:
-            m_dt.utcnow.return_value = _ts(mi=8, s=30)
+            m_dt.now.return_value = _ts(mi=8, s=30).replace(tzinfo=timezone.utc)
             task._sweep_if_due()
 
         for port in self._BANKS:
@@ -1351,7 +1351,7 @@ class TestSweep:
                                              TS_1508_STR}), \
              mock.patch.object(fit_module, 'datetime') as m_dt, \
              mock.patch.object(task, '_emit') as m_emit:
-            m_dt.utcnow.return_value = _ts(h=23, mi=59)
+            m_dt.now.return_value = _ts(h=23, mi=59).replace(tzinfo=timezone.utc)
             task._sweep_if_due()
 
         m_emit.assert_not_called()
