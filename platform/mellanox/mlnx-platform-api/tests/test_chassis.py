@@ -1325,3 +1325,31 @@ class TestElsfpChangeEvent:
         assert [call.args[0] for call in mock_sleep.call_args_list] == \
             pytest.approx([MALFUNCTION_SYSFS_READ_ERROR_DELAY_SECS] * 2, abs=0.01)
         assert mock_logger.log_warning.call_count == 2
+
+
+class TestChassisCableCartridge:
+    def test_cable_cartridge_discovery_and_indexing(self):
+        chassis = Chassis()
+        with mock.patch('sonic_platform.chassis.utils.ensure_sysfs_labels_ready') as mock_ready, \
+                mock.patch('sonic_platform.device_data.DeviceDataManager.get_cable_cartridge_count', return_value=4), \
+                mock.patch('sonic_platform.cable_cartridge.CableCartridge') as mock_ctor:
+            mock_ctor.side_effect = lambda idx: mock.MagicMock(index=idx)
+
+            assert chassis.get_num_cable_cartridges() == 4
+            cartridges = chassis.get_all_cable_cartridges()
+            assert len(cartridges) == 4
+            assert [c.index for c in cartridges] == [0, 1, 2, 3]
+            assert chassis.get_cable_cartridge(0) is cartridges[0]
+            assert chassis.get_cable_cartridge(3) is cartridges[3]
+            assert chassis.get_cable_cartridge(-1) is None
+            assert chassis.get_cable_cartridge(4) is None
+            mock_ready.assert_called_once()
+
+    def test_non_cartridge_platform_caches_empty_list(self):
+        chassis = Chassis()
+        with mock.patch('sonic_platform.chassis.utils.ensure_sysfs_labels_ready') as mock_ready, \
+                mock.patch('sonic_platform.device_data.DeviceDataManager.get_cable_cartridge_count', return_value=0):
+            assert chassis.get_num_cable_cartridges() == 0
+            assert chassis.get_all_cable_cartridges() == []
+            assert chassis.get_cable_cartridge(0) is None
+            mock_ready.assert_called_once()

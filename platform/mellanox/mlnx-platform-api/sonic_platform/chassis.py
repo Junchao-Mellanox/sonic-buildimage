@@ -129,6 +129,7 @@ class Chassis(ChassisBase):
         self.sfp_initialized_count = 0
         self.sfp_event = None
         self.reboot_cause_initialized = False
+        self._cable_cartridge_initialized = False
 
         self.sfp_module = None
         self.cpo_module = None
@@ -327,6 +328,58 @@ class Chassis(ChassisBase):
             logger.log_error(f"PDB index {index} is out of range")
             return None
         return self._pdb_list[index]
+
+    ##############################################
+    # Cable cartridge methods
+    ##############################################
+
+    def initialize_cable_cartridge(self):
+        if not self._cable_cartridge_initialized:
+            utils.ensure_sysfs_labels_ready()
+            cartridge_count = DeviceDataManager.get_cable_cartridge_count()
+            if cartridge_count > 0:
+                from .cable_cartridge import CableCartridge
+                for index in range(cartridge_count):
+                    self._cable_cartridge_list.append(CableCartridge(index))
+            self._cable_cartridge_initialized = True
+
+    def get_num_cable_cartridges(self):
+        """
+        Retrieves the number of cable cartridges available on this chassis
+
+        Returns:
+            An integer, the number of cable cartridges available on this chassis
+        """
+        self.initialize_cable_cartridge()
+        return len(self._cable_cartridge_list)
+
+    def get_all_cable_cartridges(self):
+        """
+        Retrieves all cable cartridges available on this chassis
+
+        Returns:
+            A list of objects derived from CableCartridgeBase representing all
+            cable cartridges available on this chassis
+        """
+        self.initialize_cable_cartridge()
+        return self._cable_cartridge_list
+
+    def get_cable_cartridge(self, index):
+        """
+        Retrieves the cable cartridge object at the specified (0-based) index
+
+        Args:
+            index: An integer, the index (0-based) of the cable cartridge to retrieve
+
+        Returns:
+            An object derived from CableCartridgeBase representing the specified
+            cable cartridge, or None if index is out of range
+        """
+        self.initialize_cable_cartridge()
+        if index < 0 or index >= len(self._cable_cartridge_list):
+            logger.log_error(f"Cable cartridge index {index} is out of range")
+            return None
+        return self._cable_cartridge_list[index]
 
     ##############################################
     # Fan methods
