@@ -28,7 +28,7 @@ modules_path = os.path.dirname(test_path)
 sys.path.insert(0, modules_path)
 
 from sonic_platform import utils
-from sonic_platform.pdb import LED_POWER_STATE_FILE, Pdb
+from sonic_platform.pdb import LED_POWER_STATE_FILE, Pdb, SwbPdb
 
 
 class TestPdb:
@@ -142,3 +142,90 @@ class TestPdb:
 
         mock_led_content[LED_POWER_STATE_FILE] = 'red'
         assert pdb.get_status_led() == 'red'
+
+
+class TestSwbPdb:
+    @mock.patch('os.path.exists', return_value=False)
+    def test_swb_pdb_basic(self, _mock_exists):
+        pdb = SwbPdb(0)
+        assert isinstance(pdb, Pdb)
+        assert pdb.get_name() == 'PDB 1'
+        assert pdb.get_model() == 'N/A'
+        assert pdb.get_serial() == 'N/A'
+        assert pdb.get_revision() == 'N/A'
+        assert pdb.get_presence() is True
+        assert pdb.is_replaceable() is False
+        assert pdb.get_position_in_parent() == 1
+        assert pdb._in_voltage == '/var/run/hw-management/environment/swb_hotswap_in1_input'
+        assert pdb._in_current == '/var/run/hw-management/environment/swb_hotswap_curr1_input'
+        assert pdb._in_current_scale == '/var/run/hw-management/environment/swb_hotswap_curr1_scale'
+        assert pdb._in_power == '/var/run/hw-management/environment/swb_hotswap_power1_input'
+        assert pdb._in_power_scale == '/var/run/hw-management/environment/swb_hotswap_power1_scale'
+        assert pdb._power_max == '/var/run/hw-management/environment/swb_hotswap_power1_max'
+        assert not pdb._thermal_list
+        assert pdb.get_temperature() is None
+
+    @mock.patch('os.path.exists', return_value=True)
+    def test_swb_pdb_sensors_and_status(self, _mock_exists):
+        pdb = SwbPdb(0)
+        assert len(pdb._thermal_list) == 1
+        assert pdb._thermal_list[0].get_name() == 'PDB-1 Temp'
+        assert pdb._thermal_list[0].temperature == '/var/run/hw-management/thermal/swb_hotswap_temp1_input'
+
+        mock_sysfs_content = {
+            pdb._in_voltage: 49820,
+            pdb._in_current: 2800,
+            pdb._in_current_scale: 4.5,
+            pdb._in_power: 140000000,
+            pdb._in_power_scale: 4.5,
+            pdb._power_max: 2409758965,
+            '/var/run/hw-management/alarm/swb_hotswap_in1_alarm': 0,
+            '/var/run/hw-management/alarm/swb_hotswap_in2_alarm': 0,
+            '/var/run/hw-management/alarm/swb_hotswap_curr1_alarm': 0,
+            '/var/run/hw-management/alarm/swb_hotswap_power1_alarm': 0,
+        }
+
+        def mock_read_int(file_path, **kwargs):
+            return mock_sysfs_content.get(file_path)
+
+        def mock_read_float(file_path, *args, **kwargs):
+            if file_path == pdb._thermal_list[0].temperature:
+                return 39600
+            return mock_sysfs_content.get(file_path)
+
+        with mock.patch('sonic_platform.utils.read_int_from_file', side_effect=mock_read_int), \
+             mock.patch('sonic_platform.utils.read_float_from_file', side_effect=mock_read_float), \
+             mock.patch('sonic_platform.utils.read_str_from_file', return_value='green'):
+            assert pdb.get_status() is True
+            assert pdb.get_powergood_status() is True
+            assert pdb.get_status_led() == 'green'
+            assert pdb.get_input_voltage() == 49.82
+            assert pdb.get_voltage() == 49.82
+            assert pdb.get_input_current() == 12.6
+            assert pdb.get_current() == 12.6
+            assert pdb.get_input_power() == 630.0
+            assert pdb.get_power() == 630.0
+            assert pdb.get_maximum_supplied_power() == 2409.758965
+            assert pdb.get_temperature() == 39.6
+
+            for alarm_path in pdb._alarm_files:
+                mock_sysfs_content[alarm_path] = 1
+                assert pdb.get_status() is False
+                assert pdb.get_powergood_status() is False
+                mock_sysfs_content[alarm_path] = 0
+                assert pdb.get_status() is True
+
+            mock_sysfs_content[pdb._in_voltage] = 0
+            assert pdb.get_status() is False
+            mock_sysfs_content[pdb._in_voltage] = None
+            assert pdb.get_status() is False
+
+    def test_swb_pdb_status_missing_alarm_files(self):
+        def fake_exists(path):
+            return path == '/var/run/hw-management/environment/swb_hotswap_in1_input'
+
+        with mock.patch('os.path.exists', side_effect=fake_exists), \
+             mock.patch('sonic_platform.utils.read_int_from_file', return_value=49800):
+            pdb = SwbPdb(0)
+            assert pdb.get_status() is True
+            assert pdb.get_powergood_status() is True

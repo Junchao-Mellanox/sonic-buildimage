@@ -27,6 +27,7 @@ from . import utils
 from sonic_py_common.general import check_output_pipe
 
 DEFAULT_WD_PERIOD = 65535
+SWB_HOTSWAP_IN_VOLTAGE_FILE = '/var/run/hw-management/environment/swb_hotswap_in1_input'
 
 
 class DpuInterfaceEnum(Enum):
@@ -298,9 +299,19 @@ class DeviceDataManager:
 
     @classmethod
     @utils.read_only_cache()
+    def is_pdb_hotswapable(cls):
+        return utils.read_int_from_file('/var/run/hw-management/config/hotplug_pdbs', default=0, log_func=None) > 0
+
+    @classmethod
+    @utils.read_only_cache()
     def get_pdb_count(cls):
-        """Return number of PDBs from /var/run/hw-management/config/hotplug_pdbs."""
-        return utils.read_int_from_file('/var/run/hw-management/config/hotplug_pdbs', default = 0, log_func=None)
+        """Return number of PDBs from hotplug_pdbs, or 1 if onboard SWB HSC is present on a PSU-less platform."""
+        pdb_count = utils.read_int_from_file('/var/run/hw-management/config/hotplug_pdbs', default=0, log_func=None)
+        if pdb_count > 0:
+            return pdb_count
+        if cls.get_psu_count() == 0 and os.path.exists(SWB_HOTSWAP_IN_VOLTAGE_FILE):
+            return 1
+        return 0
 
     @classmethod
     @utils.read_only_cache()

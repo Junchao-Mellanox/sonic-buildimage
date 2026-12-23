@@ -284,12 +284,16 @@ class Chassis(ChassisBase):
 
     def initialize_pdb(self):
         if not self._pdb_list:
+            hot_swapable = DeviceDataManager.is_pdb_hotswapable()
+            if not hot_swapable and DeviceDataManager.get_psu_count() == 0:
+                utils.ensure_sysfs_labels_ready()
             pdb_count = DeviceDataManager.get_pdb_count()
             if pdb_count == 0:
                 return
-            from .pdb import Pdb
+            from .pdb import Pdb, SwbPdb
+            pdb_cls = Pdb if hot_swapable else SwbPdb
             for index in range(pdb_count):
-                self._pdb_list.append(Pdb(index))
+                self._pdb_list.append(pdb_cls(index))
 
     def get_num_pdbs(self):
         """

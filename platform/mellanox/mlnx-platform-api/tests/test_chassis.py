@@ -96,6 +96,43 @@ class TestChassis:
         assert chassis.get_num_psus() == 3
 
     @mock.patch('sonic_platform.chassis.utils.ensure_sysfs_labels_ready', return_value=True)
+    def test_pdb(self, mock_ensure_sysfs):
+        from sonic_platform.pdb import Pdb, SwbPdb
+
+        # Hotplug PDB platform (e.g., SN6600-LD)
+        with mock.patch.object(DeviceDataManager, 'is_pdb_hotswapable', return_value=True), \
+             mock.patch.object(DeviceDataManager, 'get_pdb_count', return_value=2), \
+             mock.patch.object(DeviceDataManager, 'get_psu_count', return_value=0):
+            chassis = Chassis()
+            chassis.initialize_pdb()
+            assert len(chassis._pdb_list) == 2
+            assert all(type(p) is Pdb for p in chassis._pdb_list)
+            mock_ensure_sysfs.assert_not_called()
+
+        # Onboard SWB HSC platform (e.g., SN6200-LD)
+        with mock.patch.object(DeviceDataManager, 'is_pdb_hotswapable', return_value=False), \
+             mock.patch.object(DeviceDataManager, 'get_pdb_count', return_value=1), \
+             mock.patch.object(DeviceDataManager, 'get_psu_count', return_value=0):
+            chassis = Chassis()
+            assert chassis.get_num_pdbs() == 1
+            pdb_list = chassis.get_all_pdbs()
+            assert len(pdb_list) == 1
+            assert isinstance(pdb_list[0], SwbPdb)
+            assert chassis.get_pdb(0) is pdb_list[0]
+            assert chassis.get_pdb(1) is None
+            mock_ensure_sysfs.assert_called_once()
+
+        # PSU-based platform with no PDBs
+        mock_ensure_sysfs.reset_mock()
+        with mock.patch.object(DeviceDataManager, 'is_pdb_hotswapable', return_value=False), \
+             mock.patch.object(DeviceDataManager, 'get_pdb_count', return_value=0), \
+             mock.patch.object(DeviceDataManager, 'get_psu_count', return_value=2):
+            chassis = Chassis()
+            assert chassis.get_num_pdbs() == 0
+            assert chassis.get_all_pdbs() == []
+            mock_ensure_sysfs.assert_not_called()
+
+    @mock.patch('sonic_platform.chassis.utils.ensure_sysfs_labels_ready', return_value=True)
     @mock.patch('sonic_platform.device_data.DeviceDataManager.get_fan_drawer_sysfs_count')
     def test_fan(self, mock_sysfs_count, mock_ensure_sysfs):
         from sonic_platform.fan_drawer import VirtualDrawer

@@ -172,3 +172,36 @@ class TestDeviceData:
         for dpu_name in invalid_dpu_names:
             assert not DeviceDataManager.get_dpu_interface(dpu_name, DpuInterfaceEnum.MIDPLANE_INT.value)
         assert not DeviceDataManager.get_dpu_interface("", "")
+
+    def test_pdb_detection(self):
+        def reset_cache():
+            DeviceDataManager.is_pdb_hotswapable.__func__.__wrapped__.return_value = None
+            DeviceDataManager.get_pdb_count.__func__.__wrapped__.return_value = None
+
+        reset_cache()
+        with mock.patch('sonic_platform.device_data.utils.read_int_from_file', return_value=2):
+            assert DeviceDataManager.is_pdb_hotswapable() is True
+            assert DeviceDataManager.get_pdb_count() == 2
+
+        reset_cache()
+        with mock.patch('sonic_platform.device_data.utils.read_int_from_file', return_value=0), \
+             mock.patch.object(DeviceDataManager, 'get_psu_count', return_value=0), \
+             mock.patch('os.path.exists', return_value=True):
+            assert DeviceDataManager.is_pdb_hotswapable() is False
+            assert DeviceDataManager.get_pdb_count() == 1
+
+        reset_cache()
+        with mock.patch('sonic_platform.device_data.utils.read_int_from_file', return_value=0), \
+             mock.patch.object(DeviceDataManager, 'get_psu_count', return_value=2), \
+             mock.patch('os.path.exists', return_value=True):
+            assert DeviceDataManager.is_pdb_hotswapable() is False
+            assert DeviceDataManager.get_pdb_count() == 0
+
+        reset_cache()
+        with mock.patch('sonic_platform.device_data.utils.read_int_from_file', return_value=0), \
+             mock.patch.object(DeviceDataManager, 'get_psu_count', return_value=0), \
+             mock.patch('os.path.exists', return_value=False):
+            assert DeviceDataManager.is_pdb_hotswapable() is False
+            assert DeviceDataManager.get_pdb_count() == 0
+
+        reset_cache()

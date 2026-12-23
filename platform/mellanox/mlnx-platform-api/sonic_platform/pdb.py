@@ -49,11 +49,13 @@ class Pdb(PdbBase):
         # Status: system/pdb{N}_pwr_status
         self._pwr_status = os.path.join(PDB_PATH, 'system', 'pdb{}_pwr_status'.format(self.index))
 
-        # Temperature: thermal/pdb_hotswap{N}_temp1_input, _temp1_max, _temp1_crit
+        prefix = self._get_sysfs_prefix()
+
+        # Temperature: thermal/{prefix}_temp1_input, _temp1_max, _temp1_crit
         self._thermal_list = []
-        temp_path = os.path.join(PDB_PATH, 'thermal', 'pdb_hotswap{}_temp1_input'.format(self.index))
-        high_path = os.path.join(PDB_PATH, 'thermal', 'pdb_hotswap{}_temp1_max'.format(self.index))
-        crit_path = os.path.join(PDB_PATH, 'thermal', 'pdb_hotswap{}_temp1_crit'.format(self.index))
+        temp_path = os.path.join(PDB_PATH, 'thermal', '{}_temp1_input'.format(prefix))
+        high_path = os.path.join(PDB_PATH, 'thermal', '{}_temp1_max'.format(prefix))
+        crit_path = os.path.join(PDB_PATH, 'thermal', '{}_temp1_crit'.format(prefix))
         if os.path.exists(temp_path):
             self._thermal_list.append(Thermal(
                 'PDB-{} Temp'.format(self.index), temp_path,
@@ -64,12 +66,15 @@ class Pdb(PdbBase):
             logger.log_error(f"PDB {self.index} temperature file {temp_path} does not exist")
 
         env_dir = os.path.join(PDB_PATH, 'environment')
-        self._in_voltage = os.path.join(env_dir, 'pdb_hotswap{}_in1_input'.format(self.index))
-        self._in_current = os.path.join(env_dir, 'pdb_hotswap{}_curr1_input'.format(self.index))
-        self._in_current_scale = os.path.join(env_dir, 'pdb_hotswap{}_curr1_scale'.format(self.index))
-        self._in_power = os.path.join(env_dir, 'pdb_hotswap{}_power1_input'.format(self.index))
-        self._in_power_scale = os.path.join(env_dir, 'pdb_hotswap{}_power1_scale'.format(self.index))
-        self._power_max = os.path.join(env_dir, 'pdb_hotswap{}_power1_max'.format(self.index))
+        self._in_voltage = os.path.join(env_dir, '{}_in1_input'.format(prefix))
+        self._in_current = os.path.join(env_dir, '{}_curr1_input'.format(prefix))
+        self._in_current_scale = os.path.join(env_dir, '{}_curr1_scale'.format(prefix))
+        self._in_power = os.path.join(env_dir, '{}_power1_input'.format(prefix))
+        self._in_power_scale = os.path.join(env_dir, '{}_power1_scale'.format(prefix))
+        self._power_max = os.path.join(env_dir, '{}_power1_max'.format(prefix))
+
+    def _get_sysfs_prefix(self):
+        return 'pdb_hotswap{}'.format(self.index)
 
     def _read_scale_factor(self, scale_path):
         if os.path.exists(scale_path):
@@ -162,3 +167,32 @@ class Pdb(PdbBase):
 
     def get_power(self):
         return self.get_input_power()
+
+
+class SwbPdb(Pdb):
+    """Onboard switch-board 54V DC hot-swap controller (PDB integrated onto SWB)."""
+
+    ALARM_SUFFIXES = ('in1_alarm', 'in2_alarm', 'curr1_alarm', 'power1_alarm')
+
+    def __init__(self, pdb_index=0):
+        super(SwbPdb, self).__init__(pdb_index)
+        alarm_dir = os.path.join(PDB_PATH, 'alarm')
+        prefix = self._get_sysfs_prefix()
+        self._alarm_files = [
+            os.path.join(alarm_dir, '{}_{}'.format(prefix, suffix))
+            for suffix in self.ALARM_SUFFIXES
+        ]
+
+    def _get_sysfs_prefix(self):
+        return 'swb_hotswap'
+
+    def get_status(self):
+        if not self.get_presence():
+            return False
+        voltage = self.get_input_voltage()
+        if voltage is None or voltage <= 0:
+            return False
+        for alarm_path in self._alarm_files:
+            if os.path.exists(alarm_path) and utils.read_int_from_file(alarm_path, default=0, log_func=None) != 0:
+                return False
+        return True
